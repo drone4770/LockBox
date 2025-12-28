@@ -51,9 +51,15 @@ public:
 
   uint16_t update(ChasterData *data, ChasterAuth *auth);
 
-  String relock(ChasterData *data, ChasterAuth *auth) ;
+  boolean getLastVerificationPicture(ChasterData *data, ChasterAuth *auth);
 
-  boolean temporaryOpen(ChasterData *data, ChasterAuth *auth) ;
+  String relock(ChasterData *data, ChasterAuth *auth);
+
+  boolean temporaryOpen(ChasterData *data, ChasterAuth *auth);
+
+  boolean unlock(ChasterData *data, ChasterAuth *auth);
+
+  boolean triggerVerify(ChasterData *data, ChasterAuth *auth);
 
   String newlock(ChasterData *data, ChasterAuth *auth, String sharedLock, String password);
 
@@ -71,6 +77,6 @@ public:
 
   void chasterAuthCallback(ChasterAuth *auth, AsyncWebServerRequest *request);
 
-
+  String dowString(int dow);
 
 };

@@ -1,4 +1,4 @@
-//#include <WiFi.h>
+#include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include "ChasterClient.h"
@@ -6,6 +6,7 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include "RTClib.h"
+#include "SPIFFS.h"
 
 #include "lockbox.h"
 
@@ -17,12 +18,12 @@
 const char* fmtMemCk = "Free: %d\tMaxAlloc: %d\t PSFree: %d\n";
 #define MEMCK Serial.printf(fmtMemCk,ESP.getFreeHeap(),ESP.getMaxAllocHeap(),ESP.getFreePsram())
 
+
+
 ChasterClient::ChasterClient() {
   this->authCode = "";
-  this->redirectUri = "http%3A%2F%2Flockbox.local%2Fcallback";
+  this->redirectUri = String("http%3A%2F%2F") + HOSTNAME + String(".local%2Fcallback");
 }
-
-
 
 uint16_t ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
   level = 0;
@@ -74,6 +75,8 @@ uint16_t ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
       const char * str = obj["title"];
       data->title = String(str);
       //Serial.println("Title: " + data->title);
+    } else {
+      data->title = "";
     }
     if (obj.containsKey("_id")) {
       const char * str = obj["_id"];
@@ -103,7 +106,7 @@ uint16_t ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
         data->endDateTime = DateTime(yr, mnth, d, h, m, s);
         TimeSpan gts = TimeSpan(data->gmtplus * 3600);
         DateTime ed = data->endDateTime + gts;
-        sprintf( data->endDateStr, "%02d.%02d.%4d %02d:%02d", ed.day(), ed.month(), ed.year(), ed.hour(), ed.minute());
+        sprintf( data->endDateStr, "%s %02d.%02d.%4d %02d:%02d", this->dowString(ed.dayOfTheWeek()), ed.day(), ed.month(), ed.year(), ed.hour(), ed.minute());
       }
     }
     if (obj.containsKey("canBeUnlocked")) {
@@ -129,17 +132,45 @@ uint16_t ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
         //Serial.println("sharedLockName: " + data->sharedLockName);
       }
     }
+    if (obj.containsKey("user")) {
+      JsonObject u = obj["user"].as<JsonObject>();
+      if (u.containsKey("username")) {
+        const char * str = u["username"];
+        data->wearer = String(str);
+        //Serial.println("keyholder: " + data->keyholder);
+      } else {
+        data->wearer = "";
+      }
+    } else {
+      data->wearer = "";
+    }
     if (obj.containsKey("keyholder")) {
       JsonObject kh = obj["keyholder"].as<JsonObject>();
       if (kh.containsKey("username")) {
         const char * str = kh["username"];
         data->keyholder = String(str);
         //Serial.println("keyholder: " + data->keyholder);
+      } else {
+        data->keyholder = "";
+      }
+    } else {
+      data->keyholder = "";
+    }
+    data->homeActions = "";
+    if (obj.containsKey("availableHomeActions")) {
+      JsonArray eha = obj["availableHomeActions"].as<JsonArray>();
+      for(JsonVariant v : eha) {
+        if (v.containsKey("slug")) {
+          const char * str = v["title"];
+          data->homeActions += "- " + String(str) + "\n";
+        }
       }
     }
+
     data->hygieneOpenAllowed = 0;
-    data->toVerify = false;
     data->canOpen = false;
+    data->toVerify = false;
+    data->verificationPossible = false;
     if (obj.containsKey("extensions")) {
       JsonArray ea = obj["extensions"].as<JsonArray>();
       for(JsonVariant v : ea) {
@@ -161,19 +192,28 @@ uint16_t ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
                 Serial.println("Hygiene opening in action");
               }
             }
-              if(ext.containsKey("config")) {
-                JsonObject toc = ext["config"].as<JsonObject>();
-                if (toc.containsKey("openingTime")) {
-                  data->openingTime = toc["openingTime"];
-                  //Serial.print("Hygiene opening time allowed: ");
-                  //Serial.println(data->openingTime);
-                }
+            if(ext.containsKey("config")) {
+              JsonObject toc = ext["config"].as<JsonObject>();
+              if (toc.containsKey("openingTime")) {
+                data->openingTime = toc["openingTime"];
+                //Serial.print("Hygiene opening time allowed: ");
+                //Serial.println(data->openingTime);
               }
+            }
+            data->nextOpening = DateTime(1, 0, 0, 0, 0, 0);
             if(ext.containsKey("nbActionsRemaining")) {
               const int rem = ext["nbActionsRemaining"];
               if (rem > 0) {
                 data->canOpen = true;
                 //Serial.println("Hygiene opening allowed");
+
+              } else {
+                if (!ext["nextActionDate"].isNull()) {
+                  const char * str = ext["nextActionDate"];
+                  int yr, mnth, d, h, m, s, ms;
+                  sscanf( str, "%4d-%2d-%2dT%2d:%2d:%2d.%3dZ", &yr, &mnth, &d, &h, &m, &s, &ms);
+                  data->nextOpening = DateTime(yr, mnth, d, h, m, s);
+                }
               }
             }
             if(ext.containsKey("_id")) {
@@ -191,6 +231,13 @@ uint16_t ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
                 if (data->verificationCode != "") {
                   data->toVerify = true;
                 }
+              }
+            }
+            if(ext.containsKey("nextActionDate") && ext["nextActionDate"].isNull()) {
+              data->verificationPossible = true;
+              if(ext.containsKey("_id")) {
+                const char * str = ext["_id"];
+                data->verifExtId = String(str);
               }
             }
           }
@@ -223,6 +270,97 @@ uint16_t ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
   Serial.println("HTTP Code: " + String(httpCode));
 
   return httpCode;
+}
+
+boolean ChasterClient::getLastVerificationPicture(ChasterData *data, ChasterAuth *auth) {
+  Serial.println("getLastVerificationPicture()");
+  DynamicJsonDocument doc(2048);
+  WiFiClientSecure client;
+  HTTPClient http;
+  client.setCACert(root_ca);
+  uint8_t buffer[2048];
+
+  if (!data->isLockActive) {
+    Serial.println("No Lock -> No Picture to get");
+    return false;
+  }
+
+  String url = "https://api.chaster.app/locks/" + data->lockId + "/verification-pictures";
+
+  String content = "";
+  Serial.println("ready to fetch");
+
+  http.useHTTP10(true);
+  http.begin(client, url);
+  http.addHeader("Authorization", "Bearer " + auth->accessToken);
+  http.addHeader("Content-Type", "application/json");
+  int httpCode = http.GET();
+
+  String ret = http.getString();
+  Serial.println(ret);
+
+  DeserializationError err = deserializeJson(doc, ret);
+  if (err) {
+    Serial.print(F("deserializeJson() failed: "));
+    Serial.println(err.c_str());
+    return false;
+  }
+  if (doc.overflowed()) {
+    Serial.println("Overflowed");
+  }
+  Serial.println("Memory Usage: " + String(doc.memoryUsage()) + " - " + ret.length());
+
+  JsonArray array = doc.as<JsonArray>();
+  //Serial.println("Array size: " + String(array.size()));
+  if (array.size() > 0){
+    data->isLockActive = true;
+    JsonObject obj = array[0].as<JsonObject>();
+    if (obj.containsKey("verificationCode")) {
+      const char * str = obj["verificationCode"];
+      data->lastVerificationCode = String(str);
+      str = obj["submittedAt"];
+      data->lastVerificationDate = String(str);
+      str = obj["imageKey"];
+      String fileId = String(str);
+      Serial.println("Got verification with file id " + fileId);
+      url = "https://api.chaster.app/files/" + fileId;
+
+      http.useHTTP10(true);
+      http.begin(client, url);
+      http.addHeader("Authorization", "Bearer " + auth->accessToken);
+      http.addHeader("Content-Type", "application/json");
+      httpCode = http.GET();
+
+      ret = http.getString();
+      Serial.println(ret);
+
+      err = deserializeJson(doc, ret);
+      if (err) {
+        Serial.print(F("deserializeJson() failed: "));
+        Serial.println(err.c_str());
+        return 500;
+      }
+      if (doc.overflowed()) {
+        Serial.println("Overflowed");
+      }
+      obj = doc.as<JsonObject>();
+      if (obj.containsKey("url")) {
+        str = obj["url"];
+        data->lastVerificationImage = String(str);
+        Serial.println("Got image url " + data->lastVerificationImage);
+        return true;
+      } else {
+        Serial.println("No url");
+        return false;
+      }
+    } else {
+      Serial.println("No Verification picture");
+      return false;
+    }
+  } else {
+    Serial.println("No Verification");
+    return false;
+  }
 }
 
 String ChasterClient::relock(ChasterData *data, ChasterAuth *auth) {
@@ -288,8 +426,6 @@ boolean ChasterClient::temporaryOpen(ChasterData *data, ChasterAuth *auth) {
 
     String url = "https://api.chaster.app/locks/" + data->lockId + "/extensions/" + data->tempOpenId + "/action";
 
-    String lbn = lockBoxChasterName;
-    String lockCode = this->randomString(4, true);
     String content = "{\"action\": \"submit\", \"payload\": {}}";
 
     http.useHTTP10(true);
@@ -313,6 +449,72 @@ boolean ChasterClient::temporaryOpen(ChasterData *data, ChasterAuth *auth) {
   }
 }
 
+boolean ChasterClient::unlock(ChasterData *data, ChasterAuth *auth) {
+  if (data->canBeUnlocked && data->extensionsAllowUnlocking) {
+    Serial.println("unlock()");
+    DynamicJsonDocument doc(2048);
+    WiFiClientSecure client;
+    HTTPClient http;
+    client.setCACert(root_ca);
+
+    String url = "https://api.chaster.app/locks/" + data->lockId + "/unlock";
+
+    String content = "";
+
+    http.useHTTP10(true);
+    http.begin(client, url);
+    http.addHeader("Authorization", "Bearer " + auth->accessToken);
+    http.addHeader("Content-Type", "application/json");
+    int httpCode = http.POST(content);
+
+    if (httpCode == 201) {
+      Serial.println("Asked for opening");
+      return true;
+    } else {
+      Serial.println("Failed to ask for opening");
+      Serial.print(http.getString());
+      return false;
+    }
+
+  } else {
+    Serial.println("Opening not allowed");
+    return false;
+  }
+}
+
+
+boolean ChasterClient::triggerVerify(ChasterData *data, ChasterAuth *auth) {
+  if (data->verificationPossible && data->verifExtId != "") {
+    Serial.println("triggerVerify()");
+    DynamicJsonDocument doc(2048);
+    WiFiClientSecure client;
+    HTTPClient http;
+    client.setCACert(root_ca);
+
+    String url = "https://api.chaster.app/locks/" + data->lockId + "/extensions/" + data->verifExtId + "/action";
+
+    String content = "{\"action\": \"createVerificationRequest\", \"payload\": {}}";
+
+    http.useHTTP10(true);
+    http.begin(client, url);
+    http.addHeader("Authorization", "Bearer " + auth->accessToken);
+    http.addHeader("Content-Type", "application/json");
+    int httpCode = http.POST(content);
+
+    if (httpCode == 201) {
+      Serial.println("Asked for opening");
+      return true;
+    } else {
+      Serial.println("Failed to ask for opening");
+      Serial.print(http.getString());
+      return false;
+    }
+
+  } else {
+    Serial.println("Opening not allowed");
+    return false;
+  }
+}
 
 String ChasterClient::newlock(ChasterData *data, ChasterAuth *auth, String sharedLock, String password) {
   Serial.println("newlock()");
@@ -488,11 +690,33 @@ void ChasterClient::chasterAuthCallback(ChasterAuth *auth, AsyncWebServerRequest
       this->authCode = request->getParam("code")->value();
       Serial.println("Received auth code " + this->authCode);
       this->getToken(auth, "authorization_code", this->authCode);
-      request->redirect( "http://lockbox.local/" );
+      request->redirect(String("http://") + HOSTNAME + String(".local"));
     } else {
       request->send(403, "text/plain", "Forbidden");
     }
   } else {
     request->send(400, "text/plain", "Bad Request");
   }
+}
+
+String ChasterClient::dowString(int dow) {
+  switch (dow) {
+    case 0:
+      return "Sun";
+    case 1:
+      return "Mon";
+    case 2:
+      return "Tue";
+    case 3:
+      return "Wed";
+    case 4:
+      return "Thu";
+    case 5:
+      return "Fri";
+    case 6:
+      return "Sat";
+    case 7:
+      return "Sun";
+  }
+  return "";
 }
