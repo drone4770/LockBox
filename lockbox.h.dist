@@ -8,3 +8,5 @@
 // These id and secret can be obtain in the developer part od Chaster.app
 #define clientId "chaster-client-id"
 #define clientSecret "chaster-client.secret"
+
+#define HOSTNAME "lockbox2"
