@@ -2,8 +2,6 @@
 
 #include "RTClib.h"
 
-typedef void (*DrawingCallback)();
-
 typedef struct ChasterAuth {
   // "access_token": "XXX"
   String accessToken;
@@ -33,7 +31,7 @@ typedef struct ChasterData {
   String verifExtId;
   DateTime endDateTime;
   DateTime frozenAt;
-  uint32_t totalDuration = 0;
+  uint64_t totalDuration = 0;
   String keyholder;
   String sharedLockId;
   String sharedLockName;
@@ -46,7 +44,7 @@ typedef struct ChasterData {
   bool toVerify = false;
   bool verificationPossible = false;
   bool canOpen = false;
-  DateTime openedAtDateTime;
+  DateTime openedAtDateTime = DateTime(1, 0, 0, 0, 0, 0);
   DateTime nextOpening = DateTime(1, 0, 0, 0, 0, 0);
   uint32_t openingTime;
   uint8_t gmtplus = 0;

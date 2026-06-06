@@ -3,6 +3,10 @@
 #include <SPIFFS.h>
 #include "ChasterData.h"
 #include <ESPAsyncWebServer.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include "messages.h"
 
 
 class ChasterClient {
@@ -20,15 +24,17 @@ private:
   uint8_t level = 0;
   uint8_t arrayLevel = 0;
   uint16_t currentImageHeight;
-  DrawingCallback *drawingCallback;
   String clientId;
   String clientSecret;
   String redirectUri;
   String stateKey;
   String authCode;
   String trackID;
-
-  void executeCallback();
+  
+  // Reusable HTTP objects
+  WiFiClientSecure _client;
+  HTTPClient _http;
+  DynamicJsonDocument _doc;
 
   // root certificate for api.chaster.app
   const char* root_ca= \
@@ -59,17 +65,9 @@ public:
 
   boolean unlock(ChasterData *data, ChasterAuth *auth);
 
-  boolean triggerVerify(ChasterData *data, ChasterAuth *auth);
-
   String newlock(ChasterData *data, ChasterAuth *auth, String sharedLock, String password);
 
   int getToken(ChasterAuth *auth, String grantType, String code);
-
-  void setDrawingCallback(DrawingCallback *drawingCallback) {
-    this->drawingCallback = drawingCallback;
-  }
-
-  String waitForAuthCode();
 
   String randomString(int ch, bool numcode);
 

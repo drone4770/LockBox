@@ -7,13 +7,15 @@
 #include "SPIFFS.h"
 //#include <SD.h>
 #include <ESPmDNS.h>
+#include <esp_task_wdt.h>
 
 //#include <Adafruit_GFX.h>
 
 #include "Chasterclient.h"
 #include "ChasterData.h"
 
-#include "lockbox.h"
+#include "secrets.h"
+#include "messages.h"
 #include "lockboxDisplay.h"
 
 Preferences preferences;
@@ -30,40 +32,27 @@ Preferences preferences;
 // Replace with your network credentials
 
 
-#define COUNTDOWN 5
-#define INCREMENT 60 * 1000
-
 #define BUTTON_PIN 18
 #define LID_PIN 15
 #define TOUCHPIN 10
 
+// serial debug, need BOOT button access to flash if set to 1
+#define DEBUG 0
+
 #define DISPLAY_DEBUG 0
 
-// ESP32 settings
+// Debug logging macros - use LOG/LOGLN/LOGF instead of Serial.print/Serial.println/Serial.printf
+#define LOG(x)       do { if (DEBUG) Serial.print(x); } while(0)
+#define LOGLN(x)     do { if (DEBUG) Serial.println(x); } while(0)
+#define LOGF(fmt, ...) do { if (DEBUG) Serial.printf(fmt, ##__VA_ARGS__); } while(0)
 
 #define SRAM_CS 32
 #define LEDPIN 17
 
-#define FILE_NAME "/logfile.txt"
-
-//std::mutex file_mutex;
-
-unsigned long timer = 10000;     // timer for screen shutdown when paused
-unsigned long timerMsg = 20000;  // timer for screen shutdown when no message is received
-
 // Set web server port number to 80
 AsyncWebServer server(80);
-// Variable to store the HTTP request
-String header;
 // Assign output variables to GPIO pins
 const int outputrelay = 16;
-
-unsigned long startTimer;
-unsigned long timerDuration = 0;
-unsigned long remainingTime = 0;
-unsigned long lastPrint = ULONG_MAX;
-unsigned long buttonTimer = 0;
-unsigned long lastTimerChange;
 
 Bounce debouncer = Bounce();     // Instantiate a Bounce object
 Bounce debouncerLid = Bounce();  // Instantiate a Bounce object
@@ -71,19 +60,19 @@ Bounce debouncerLid = Bounce();  // Instantiate a Bounce object
 boolean unlockAuthorizedLed = false;
 boolean ledOn = false;
 boolean lockOpen = false;
-boolean unlockOnce = true;
-unsigned long unlockTimer = 0;
-String securitypin;
 unsigned long timeBlink = 1000;
-unsigned long timeFastBlink = 300;
 unsigned long lastBlink = millis();
+boolean blinkOpen = false;
+unsigned long timeBlinkOpenOff = 5000;
+unsigned long timeBlinkOpenOn = 500;
+unsigned long lastBlinkOpen = millis();
 unsigned long lastUpdate = millis();
 boolean lidOpen = false;
 int rtcFound = 0;
 int needAdjust = 0;
 const long gmtOffset_sec = 0;
 const int daylightOffset_sec = 0;
-char *ntpServerValue = "pool.ntp.org";
+const char *ntpServerValue = "pool.ntp.org";
 unsigned long lasthourCheck = 0;
 unsigned long lastminuteCheck = 0;
 uint16_t lastyear = 0;
@@ -96,15 +85,16 @@ String message = "";
 String chasterLock = "";
 ChasterAuth auth;
 ChasterData data;
-ChasterClient cclient = ChasterClient();
-String lockCode;
-String lastHOT;
+ChasterClient cclient;
+String lockCode = "";
+String lastHOT = "";
 boolean lastCanOpen = false;
 boolean getVerificationPicture = false;
 boolean hasPicture = false;
 boolean wasVerify = false;
 unsigned long downloadPictureTimer = 0;
-
+unsigned long authTimer = 0;
+boolean waitingForAuth = false;
 
 String chasterMessage = "";
 uint8_t nowifi_count = 0;
@@ -113,10 +103,6 @@ String lastTaskList = "";
 
 String newSharedLock = "";
 String newSharedLockPwd = "";
-
-bool sdinit = false;
-
-File myFile;
 
 unsigned long lastTouchCheck = 0;
 bool keyInBox = false;
@@ -235,51 +221,84 @@ String modeString() {
 String remainString(DateTime now) {
   String remain = "";
   if (data.isLockActive && data.canBeUnlocked && data.extensionsAllowUnlocking) {
-    remain = "Ready to unlock";
+    remain = FPSTR(MSG_READY_TO_UNLOCK);
   } else if (data.isLockActive && data.frozen && data.frozenAt < data.endDateTime && data.displayRemainingTime) {
     TimeSpan ts = data.endDateTime - data.frozenAt;
+    remain = FPSTR(MSG_FROZEN_ON);
     if (ts.days() == 0) {
-      String h = ts.hours() > 9 ? String(ts.hours()) : "0" + String(ts.hours());
-      String m = ts.minutes() > 9 ? String(ts.minutes()) : "0" + String(ts.minutes());
-      remain = "Frozen on " + h + "h" + m;
+      remain += String(ts.hours());
+      remain += FPSTR(MSG_HOURS);
+      remain += String(ts.minutes());
+      remain += FPSTR(MSG_MINUTES);
     } else {
-      String h = ts.hours() > 9 ? String(ts.hours()) : "0" + String(ts.hours());
-      remain = "Frozen on " + String(ts.days()) + "d " + h + "h";
+      remain += String(ts.days());
+      remain += FPSTR(MSG_DAYS);
+      remain += String(ts.hours());
+      remain += FPSTR(MSG_HOURS);
     }
-    remain += " (" + String(data.endDateStr) + ")";
+    DateTime ne = now + ts;
+    char newEndStr[23];
+    sprintf(newEndStr, "%s %02d.%02d.%4d at ~%02dh", cclient.dowString(ne.dayOfTheWeek()).c_str(), ne.day(), ne.month(), ne.year(), ne.hour());
+    remain += FPSTR(MSG_OPEN_PAREN);
+    remain += newEndStr;
+    remain += FPSTR(MSG_CLOSE_PAREN);
   } else if (data.isLockActive && now < data.endDateTime && data.displayRemainingTime) {
     TimeSpan ts = data.endDateTime - now;
+    remain = "";
     if (ts.days() == 0) {
-      String h = ts.hours() > 9 ? String(ts.hours()) : "0" + String(ts.hours());
-      String m = ts.minutes() > 9 ? String(ts.minutes()) : "0" + String(ts.minutes());
-      remain = h + "h" + m + " until end. ";
+      remain += String(ts.hours());
+      remain += FPSTR(MSG_HOURS);
+      remain += String(ts.minutes());
+      remain += FPSTR(MSG_MINUTES);
+      remain += FPSTR(MSG_UNTIL_END);
     } else {
-      String h = ts.hours() > 9 ? String(ts.hours()) : "0" + String(ts.hours());
-      remain = String(ts.days()) + "d " + h + "h until end. ";
+      remain += String(ts.days());
+      remain += FPSTR(MSG_DAYS);
+      remain += String(ts.hours());
+      remain += FPSTR(MSG_HOURS);
+      remain += FPSTR(MSG_UNTIL_END);
     }
-    remain += "(" + String(data.endDateStr) + ")";
+    remain += FPSTR(MSG_OPEN_PAREN);
+    remain += data.endDateStr;
+    remain += FPSTR(MSG_CLOSE_PAREN);
   } else if (data.isLockActive && !data.displayRemainingTime) {
-    remain = "??d ??h?? (Timer hidden";
+    remain = FPSTR(MSG_TIMER_HIDDEN);
     if (data.frozen ) {
-      remain += " and frozen";
+      remain += FPSTR(MSG_AND_FROZEN);
     }
-    remain += ")";
+    remain += FPSTR(MSG_CLOSE_PAREN);
   } else if (data.isLockActive && !data.extensionsAllowUnlocking) {
-    remain = "Missing actions to unlock";
+    remain = FPSTR(MSG_MISSING_ACTIONS);
   }
-  Serial.print("remain: ");
-  Serial.println(remain);
+  LOGF("remain: %s", remain.c_str());
   return remain;
 }
 
 String currentTimeString() {
   TimeSpan ts = TimeSpan(0, data.gmtplus, 0, 0);
   DateTime now = getTime() + ts;
-  String M = now.month() > 9 ? String(now.month()) : "0" + String(now.month());
-  String D = now.day() > 9 ? String(now.day()) : "0" + String(now.day());
-  String h = now.hour() > 9 ? String(now.hour()) : "0" + String(now.hour());
-  String m = now.minute() > 9 ? String(now.minute()) : "0" + String(now.minute());
-  return D + "." + M + "." + String(now.year()) + " " + h + ":" + m;
+  String result;
+  result.reserve(20);  // "DD.MM.YYYY HH:MM\0"
+
+  if (now.day() < 10) result += "0";
+  result += String(now.day());
+  result += ".";
+
+  if (now.month() < 10) result += "0";
+  result += String(now.month());
+  result += ".";
+
+  result += String(now.year());
+  result += " ";
+
+  if (now.hour() < 10) result += "0";
+  result += String(now.hour());
+  result += ":";
+
+  if (now.minute() < 10) result += "0";
+  result += String(now.minute());
+
+  return result;
 }
 
 const char* wl_status_to_string(wl_status_t status) {
@@ -292,6 +311,7 @@ const char* wl_status_to_string(wl_status_t status) {
     case WL_CONNECT_FAILED: return "WL_CONNECT_FAILED";
     case WL_CONNECTION_LOST: return "WL_CONNECTION_LOST";
     case WL_DISCONNECTED: return "WL_DISCONNECTED";
+    default: return "UNKNOWN";
   }
 }
 
@@ -300,31 +320,51 @@ String timeSpent () {
     int m = (data.totalDuration / (60 * 1000)) % 60;
     int h = (data.totalDuration / (3600 * 1000)) % 24;
     int d = (data.totalDuration / (24 * 3600 * 1000));
-    String spent = "Locked for ";
-    if (d > 0) spent += String(d) + "d ";
-    spent += String(h) + "h";
-    if (d == 0) spent += m > 9 ? String(m) : "0" + String(m);
+    String spent;
+    spent.reserve(32);  // "Locked for DDd HHhMM"
+    spent = FPSTR(MSG_LOCKED_FOR);
+    if (d > 0) {
+      spent += String(d);
+      spent += FPSTR(MSG_DAYS);
+    }
+    spent += String(h);
+    spent += FPSTR(MSG_HOURS);
+    if (d == 0) {
+      if (m < 10) spent += "0";
+      spent += String(m);
+    }
     return spent;
   }
   return "";
 }
 
 String taskList (DateTime now) {
-  String list = "";
-  Serial.println("Year open " + String(data.nextOpening.year()));
+  String list;
+  list.reserve(256);
+  LOGF("Year open %d", data.nextOpening.year());
   if (data.isLockActive) {
     if (data.canOpen) {
-      list += "- Hygiene opening allowed.\n";
+      list += FPSTR(MSG_HYGIENE_ALLOWED);
     } else if (data.nextOpening.year() > 2020) {
       TimeSpan ts = data.nextOpening - getTime();
-      list += "- Next Hygiene Opening possible in ";
-      if (ts.days() == 0) {
-        String h = ts.hours() > 9 ? String(ts.hours()) : "0" + String(ts.hours());
-        String m = ts.minutes() > 9 ? String(ts.minutes()) : "0" + String(ts.minutes());
-        list += h + "h " + m + "min \n";
+      list += FPSTR(MSG_NEXT_OPENING);
+      if (ts.days() == 0  && ts.hours() < 2) {
+        list += String(ts.hours());
+        list += FPSTR(MSG_HOURS);
+        list += " ";
+        list += String(ts.minutes());
+        list += FPSTR(MSG_MINUTES);
+        list += "\n";
+      } else if (ts.days() == 0  && ts.hours() >= 2) {
+        list += String(ts.hours());
+        list += FPSTR(MSG_HOURS);
+        list += "\n";
       } else {
-        String h = ts.hours() > 9 ? String(ts.hours()) : "0" + String(ts.hours());
-        list += String(ts.days()) + "d " + h + "h \n";
+        list += String(ts.days());
+        list += FPSTR(MSG_DAYS);
+        list += String(ts.hours());
+        list += FPSTR(MSG_HOURS);
+        list += " \n";
       }
     }
     if (data.homeActions != "") {
@@ -343,9 +383,9 @@ void changeModeDisplay(boolean fullClear = false) {
   setFont(OpenSans48B);
   drawString(10, 10, lastModeString, LEFT);
   setFont(OpenSans12);
-  drawString(EPD_WIDTH-10, 10, "Last updated: " + currentTimeString() , RIGHT);
+  drawString(EPD_WIDTH-10, 10, String(FPSTR(MSG_LAST_UPDATED)) + currentTimeString() , RIGHT);
   if (data.isLockActive) {
-    drawString(EPD_WIDTH-10, 40, "Locked User: " + data.wearer , RIGHT);
+    drawString(EPD_WIDTH-10, 40, String(FPSTR(MSG_LOCKED_USER)) + data.wearer , RIGHT);
     drawString(EPD_WIDTH-10, 70, lastTimeSpent , RIGHT);
   }
   setFont(OpenSans18B);
@@ -353,29 +393,31 @@ void changeModeDisplay(boolean fullClear = false) {
   setFont(OpenSans18B);
   if (data.isLockActive) {
     if (data.keyholder != "") {
-      drawString(10, 155, "Locked by " + data.keyholder, LEFT);
+      drawString(10, 155, String(FPSTR(MSG_LOCKED_BY)) + data.keyholder, LEFT);
     } else {
-      drawString(10, 155, "Self Locked", LEFT);
+      drawString(10, 155, FPSTR(MSG_SELF_LOCKED), LEFT);
     }
+  } else {
+    hasPicture = false;
   }
   if (message != "") {
     setFont(OpenSans18B);
     drawString(10, 210, message, LEFT);
   } else if (data.isLockActive && data.title != "") {
     setFont(OpenSans18);
-    drawString(10, 220, "Lock title: " + data.title, LEFT);
+    drawString(10, 220, String(FPSTR(MSG_LOCK_TITLE)) + data.title, LEFT);
   }
 
   if (lidOpen && lockMode != FREE && lockMode != ONCE) {
     setFont(OpenSans48B);
-    drawString(10, 280, "PLEASE CLOSE LID!!", LEFT);
+    drawString(10, 280, FPSTR(MSG_PLEASE_CLOSE_LID), LEFT);
     if (data.hygieneOpenAllowed == 1) {
       setFont(OpenSans32B);
       drawString(10, 390, lastHOT, LEFT);
     }
   } else if (data.isLockActive && data.toVerify) {
     setFont(OpenSans32B);
-    drawString(10, 270, "Verification code:", LEFT);
+    drawString(10, 270, FPSTR(MSG_VERIFICATION_CODE), LEFT);
     setFont(OpenSans96B);
     drawString(EPD_WIDTH/2, 370, data.verificationCode, CENTER);
   } else if (!wifiConnected) {
@@ -403,14 +445,14 @@ void setMessage (String msg, boolean temporary = false) {
 
 
 void changeMode(lockModeType mode, boolean updateDisplay = true) {
-  Serial.println("changeMode(" + String(mode) + ")");
+  LOGF("changeMode(%d)", mode);
   if (lockMode != mode) {
     lockMode = mode;
     if (lockMode > 1) {
       unlockAuthorizedLed = false;
     }
     preferences.putChar("lockmode", (uint8_t)mode);
-    Serial.println("Status: " + modeString());
+    LOGF("Status: %s", modeString().c_str());
     if (updateDisplay) changeModeDisplay();
   }
 }
@@ -421,33 +463,25 @@ void doChasterAuth() {
   String code = "";
   String grantType = "";
   if (auth.refreshToken == "") {
-    Serial.println("No refresh token found. Requesting through browser");
-
-
-    Serial.println(String("Open browser at http:///") + HOSTNAME + String(".local\n"));
-
+    if (!waitingForAuth) {
+      LOGLN("No refresh token found. Requesting through browser");
+      LOGF("Open browser at http://%s.local\n", HOSTNAME);
       setMessage(String("connect to \nhttp://") + HOSTNAME + String(".local/auth"), false);
-
-    while (auth.accessToken == "" && auth.refreshToken == "") {
-      delay(500);
-    }
-    if (auth.refreshToken != "") {
-      Serial.println("Saving refresh token in preferences");
-      preferences.putString("cRefreshToken", auth.refreshToken);
-      setMessage("");
+      waitingForAuth = true;
+      authTimer = millis();
     }
   } else {
-    Serial.println("Using refresh token found in preferences");
+    LOGLN("Using refresh token found in preferences");
     code = auth.refreshToken;
     grantType = "refresh_token";
     int tokenRet = cclient.getToken(&auth, grantType, code);
-    Serial.printf("Refresh token: %s\nAccess Token: %s\n", auth.refreshToken.c_str(), auth.accessToken.c_str());
+    LOGF("Refresh token: %s\nAccess Token: %s\n", auth.refreshToken.c_str(), auth.accessToken.c_str());
   }
 }
 
 
 void unlock() {
-  Serial.println("Unlock");
+  LOGLN("Unlock");
   unlockAuthorizedLed = false;
   digitalWrite(outputrelay, LOW);
   lockOpen = true;
@@ -486,22 +520,31 @@ String getStateString() {
 }
 
 String hygieneOpeningTime(DateTime now) {
-  TimeSpan ts = now - data.openedAtDateTime;
-  int32_t diff = data.openingTime - ts.totalseconds();
-  String line2;
-  if (diff <= 0) {
-    line2 = "TOO LATE !";
-  } else {
-    TimeSpan ts2 = TimeSpan(diff);
-    String m = ts2.minutes() > 9 ? String(ts2.minutes()) : "0" + String(ts2.minutes());
-    String h = ts2.hours() > 0 ? String(ts2.hours()) + "h " : "";
-    line2 = h + m + "min" + " REMAINING!!";
+  String line2 = "";
+  if (data.openedAtDateTime != DateTime(1, 0, 0, 0, 0, 0) && data.hygieneOpenAllowed == 1) {
+    TimeSpan ts = now - data.openedAtDateTime;
+    int32_t diff = data.openingTime - ts.totalseconds();
+    line2.reserve(32);
+    if (diff <= 0) {
+      line2 = FPSTR(MSG_TOO_LATE);
+    } else {
+      TimeSpan ts2 = TimeSpan(diff);
+      if (ts2.hours() > 0) {
+        line2 += String(ts2.hours());
+        line2 += FPSTR(MSG_HOURS);
+        line2 += " ";
+      }
+      if (ts2.minutes() < 10) line2 += "0";
+      line2 += String(ts2.minutes());
+      line2 += FPSTR(MSG_MINUTES);
+      line2 += FPSTR(MSG_REMAINING);
+    }
   }
   return line2;
 }
 
 void updateChasterState(DateTime now) {
-  Serial.println("updateChasterState");
+  LOGLN("updateChasterState");
   bool update = false;
   if (lastToVerify != data.toVerify) {
     lastToVerify = data.toVerify;
@@ -574,7 +617,7 @@ void updateChasterState(DateTime now) {
 }
 
 void startScreen() {
-  Serial.println("startScreen()");
+  LOGLN("startScreen()");
   displayInit();
 
   Serial.print("EPD_WIDTH: ");
@@ -598,7 +641,7 @@ void reconnect() {
   int tries = 0;
   if (WiFi.status() != WL_CONNECTED) {
     wifiConnected = false;
-    Serial.println("Attempting WiFi reconnect");
+    LOGLN("Attempting WiFi reconnect");
     WiFi.disconnect();
     WiFi.begin(wifissid, wifipassword);
     while (WiFi.status() != WL_CONNECTED) {
@@ -606,17 +649,17 @@ void reconnect() {
       if (++tries > 5) break;
     }
     if (WiFi.status() == WL_CONNECTED) {
-      Serial.println("WiFi reconnected");
+      LOGLN("WiFi reconnected");
       lastRemainString = "Wifi Reconnected";
       wifiConnected = true;
     } else {
-      Serial.println("Wifi Not Connectd");
+      LOGLN("Wifi Not Connectd");
     }
   }
 }
 
 void startWifi() {
-  Serial.println("startWifi");
+  LOGLN("startWifi");
   int tries = 0;
   wifiConnected = false;
   WiFi.begin(wifissid, wifipassword);
@@ -628,20 +671,22 @@ void startWifi() {
   epd_poweron();
   setFont(OpenSans18);
   if (WiFi.status() == WL_CONNECTED) {
-    drawString(20, 120, "Wifi Connected.", LEFT);
+    drawString(20, 120, FPSTR(MSG_WIFI_CONNECTED), LEFT);
     String ip = WiFi.localIP().toString();
-    drawString(20, 180, "IP Address: " + ip , LEFT);
+    drawString(20, 180, String(FPSTR(MSG_IP_ADDRESS)) + ip , LEFT);
     wifiConnected = true;
   } else {
-    drawString(20, 120, "Wifi NOT Connected.", LEFT);
+    drawString(20, 120, FPSTR(MSG_WIFI_NOT_CONNECTED), LEFT);
   }
   epd_update();
   epd_poweroff();
 }
 
 void setup() {
+#if DEBUG
   Serial.begin(115200);
   Serial.println("setup");
+#endif
 
   if (!rtc.begin()) {
     Serial.println("Couldn't find RTC");
@@ -671,6 +716,15 @@ void setup() {
   chasterLock = preferences.getString("chasterLock", "");
   auth.refreshToken = preferences.getString("cRefreshToken", "");
   lockCode = preferences.getString("lockCode", "");
+
+  // Reserve space for strings to prevent heap fragmentation
+  message.reserve(256);
+  lastTimeSpent.reserve(128);
+  lastTaskList.reserve(512);
+  lastRemainString.reserve(256);
+  lastModeString.reserve(64);
+  data.homeActions.reserve(512);
+  data.unlockReason.reserve(128);
 
   lastModeString = modeString();
 
@@ -779,7 +833,11 @@ void setup() {
 
   server.on("/auth", HTTP_GET, [](AsyncWebServerRequest *request) {
       preferences.putString("cRefreshToken", "");
-      cclient.chasterAuth(request);
+      if (lockMode != LOCKED || waitingForAuth) {
+        cclient.chasterAuth(request);
+      } else {
+        setMessage("Cannot re-authenticate while locked", true);
+      }
     });
   server.on("/callback", HTTP_GET, [](AsyncWebServerRequest *request) {
       cclient.chasterAuthCallback(&auth, request);
@@ -790,12 +848,22 @@ void setup() {
       if (lockMode != LOCKED) {
         if (request->hasParam("sharedlock")) {
           newSharedLock = request->getParam("sharedlock")->value();
+          // Validate input length
+          if (newSharedLock.length() == 0 || newSharedLock.length() > 64) {
+            request->send(400, "text/plain", "Invalid sharedlock");
+            return;
+          }
         } else {
           request->send(400, "text/plain", "Bad Request");
           return;
         }
         if (request->hasParam("password")) {
           newSharedLockPwd = request->getParam("password")->value();
+          // Validate password length
+          if (newSharedLockPwd.length() > 64) {
+            request->send(400, "text/plain", "Invalid password");
+            return;
+          }
         } else {
           newSharedLockPwd = "";
         }
@@ -812,6 +880,10 @@ void setup() {
 
   Serial.println("Server started");
 
+  // Initialize watchdog timer (30 seconds)
+  esp_task_wdt_init(30, true);
+  esp_task_wdt_add(NULL);
+
   Serial.println("Setup finished");
   changeModeDisplay();
 
@@ -823,6 +895,24 @@ void loop() {
   DateTime now = getTime();
   unsigned long timeNow = now.secondstime();
   unsigned long millisNow = millis();
+  esp_task_wdt_reset();  // Feed the watchdog
+
+  // Check if auth callback has completed or timed out
+  if (waitingForAuth) {
+    if (auth.accessToken != "" || auth.refreshToken != "") {
+      waitingForAuth = false;
+      authTimer = 0;
+      if (auth.refreshToken != "") {
+        Serial.println("Saving refresh token in preferences");
+        preferences.putString("cRefreshToken", auth.refreshToken);
+        setMessage("");
+      }
+    } else if (millis() - authTimer > 600000) {  // 10 minutes timeout
+      waitingForAuth = false;
+      authTimer = 0;
+      setMessage("Auth timeout - retry");
+    }
+  }
 
   if (millis() > lasthourCheck + 60*60*1000 || lastyear != now.year()) {
     lasthourCheck = millis();
@@ -860,7 +950,7 @@ void loop() {
     if (WiFi.status() != WL_CONNECTED) {
       wifiConnected = false;
       changeModeDisplay();
-      Serial.println("Wifi NOT Connected");
+      LOGLN(FPSTR(MSG_WIFI_NOT_CONNECTED));
       reconnect();
     } else {
       wifiConnected = true;
@@ -941,24 +1031,17 @@ void loop() {
   debouncerLid.update();      // Update the Bounce instance
   if (debouncerLid.fell()) {  // Call code if button transitions from HIGH to LOW
     Serial.println("Lid Closed");
-    digitalWrite(LEDPIN, LOW);
+    blinkOpen=false;
     lidOpen = false;
     if (data.isLockActive && data.hygieneOpenAllowed == 1) {
-      setMessage("Relocking Chaster.app", false);
+      setMessage("Relocking Chaster.app", true);
       data.hygieneOpenAllowed = 0;
       lockCode = cclient.relock(&data, &auth);
       if (lockCode != "") {
         preferences.putString("lockCode", lockCode);
         Serial.println("Hygiene opening finished with code " + lockCode);
         changeMode(LOCKED, false);
-        if (data.verificationPossible) {
-          setMessage("Triggering verification picture on Chaster.app", false);
-          if (!cclient.triggerVerify(&data, &auth)) {
-            setMessage("Failed to trigger verification", true);
-          }
-          lastUpdate = millis();
-        }
-        message = "";
+
       } else {
         Serial.println("Failed to relock");
         setMessage("Failed to relock", false);
@@ -974,12 +1057,23 @@ void loop() {
   }
 
   if (lidOpen && lockMode != FREE && lockMode != ONCE) {
-    digitalWrite(LEDPIN, HIGH);
+    blinkOpen=true;
   } else if (lidOpen && lockMode == ONCE) {
     changeMode(LOCKED);
   }
 
-  if (unlockAuthorizedLed) {
+  if (blinkOpen == true) {
+    if (ledOn && (timeBlinkOpenOn + lastBlinkOpen < millisNow)) {
+      //Serial.println("blink");
+      lastBlinkOpen = millisNow;
+      digitalWrite(LEDPIN, LOW);
+      ledOn = false;
+     } else if (!ledOn && (timeBlinkOpenOff + lastBlinkOpen < millisNow)) {
+      lastBlinkOpen = millisNow;
+      digitalWrite(LEDPIN, HIGH);
+      ledOn = true;
+    }
+  } else if (unlockAuthorizedLed) {
     //Serial.print(".");
     if (timeBlink < millisNow - lastBlink) {
       //Serial.println("blink");
