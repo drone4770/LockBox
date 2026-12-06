@@ -103,10 +103,71 @@
         <div class="col-2">
           <button id="buttonstartChaster"
                   onClick="startChaster('')" class="stdbutton">Sart Chaster.app session</button>
-
+          <div id="ChasterResult" style="font-size: 1.2vw;"></div>
         </div>
         <div class="col-3">
         </div>
+      </div>
+
+      <div class="row" style="padding-top: 20px;">
+        <div class="col-1"></div>
+        <div class="col-2" style="font-size: 2vw;">
+          Start from my template :
+        </div>
+        <div class="col-3"></div>
+      </div>
+      <div class="row">
+        <div class="col-1"></div>
+        <div class="col-2">
+          <div style="padding-bottom: 10px; font-size: 1.2vw;">Starts a self-lock from one of your shared locks
+            tagged "Control", with the duration chosen here</div>
+        </div>
+        <div class="col-3"></div>
+      </div>
+      <div class="row">
+        <div class="col-1"></div>
+        <div class="col-2">
+          Template:<br /><select id="TemplateSelect" onChange="templateChanged()"></select>
+        </div>
+        <div class="col-3"></div>
+      </div>
+      <div class="row" style="padding-top: 5px;">
+        <div class="col-1"></div>
+        <div class="col-2">
+          Duration:<br />
+          <input id="DurationDays" type="number" min="0" max="30" value="0" style="width: 4em;"> days
+          <input id="DurationHours" type="number" min="0" max="23" value="0" style="width: 4em;"> hours
+          <input id="DurationMinutes" type="number" min="0" max="59" value="0" style="width: 4em;"> minutes
+        </div>
+        <div class="col-3"></div>
+      </div>
+      <div class="row" style="padding-top: 5px;">
+        <div class="col-1"></div>
+        <div class="col-2">
+          <label><input id="OfferToKeyholder" type="checkbox"> Offer to keyholder</label>
+          <input id="Keyholder" maxlength="40" size="20" placeholder="username">
+        </div>
+        <div class="col-3"></div>
+      </div>
+      <div class="row" style="padding-top: 5px;">
+        <div class="col-1"></div>
+        <div class="col-2">
+          Keyholder permissions:<br />
+          <select id="Permissions">
+            <option value="standard">Standard</option>
+            <option value="trusted_keyholder">Trusted keyholder</option>
+            <option value="full_trust">Full trust</option>
+          </select>
+        </div>
+        <div class="col-3"></div>
+      </div>
+      <div class="row" style="padding-top: 5px;">
+        <div class="col-1"></div>
+        <div class="col-2">
+          <button id="buttonstartSelfLock" onClick="startSelfLock()" class="stdbutton">Start lock from template</button>
+          <div id="SelfLockResult" style="font-size: 1.2vw;"></div>
+        </div>
+        <div class="col-3"></div>
       </div>
 
     </div><!-- magnetic lock -->

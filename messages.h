@@ -5,6 +5,10 @@
 const char MSG_LOCKED_BY[] PROGMEM = "Locked by ";
 const char MSG_SELF_LOCKED[] PROGMEM = "Self Locked";
 const char MSG_HYGIENE_ALLOWED[] PROGMEM = "- Hygiene opening allowed.\n";
+const char MSG_CURRENT_TASK[] PROGMEM = "- Current task: ";
+const char MSG_HABIT_PREFIX[] PROGMEM = "- ";
+const char MSG_HABIT_LEFT[] PROGMEM = " left";
+const char MSG_LAST_WHEEL[] PROGMEM = "- Wheel of fortune: ";
 const char MSG_NEXT_OPENING[] PROGMEM = "- Next Hygiene Opening possible in ";
 const char MSG_DAYS[] PROGMEM = "d ";
 const char MSG_HOURS[] PROGMEM = "h";

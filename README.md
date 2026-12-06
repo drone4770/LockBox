@@ -18,6 +18,9 @@ Fot this project I used:
 
 ## Features
  * Web page to start a session using a chaster.app shared lock ID
+ * Web page and HTTP API to start a self-lock from one of your own shared
+   locks used as a template, with an exact duration, optionally offered to a
+   keyholder
  * Can work completely battery powered (unlock included)
  * Integration with chaster.app :
    * The box can be linked to a Chaster.app account
@@ -32,10 +35,178 @@ Fot this project I used:
    * Trigger a verification picture after re-lock if the extension is
      available.
    * When a verification code is generated on Chaster.app for a new verification picture, the code is displayed in big on the screen so the wearer can take the picture with the box and doesn't need to write codes anymore
+   * The last verification picture is downloaded by the box and shown by
+     `GET /verificationpicture`, without being logged in to Chaster.app
+
+## HTTP API
+
+`GET /getChasterInfo` returns the timing of the current Chaster.app lock as JSON:
+
+```json
+{
+  "active": true,
+  "startedAt": 1765000000000,
+  "remainingMs": 273600000,
+  "timerHidden": false,
+  "frozen": false
+}
+```
+
+* `active`: a Chaster.app lock is linked to the box
+* `startedAt`: lock start date in epoch milliseconds (`null` when there is no lock)
+* `remainingMs`: remaining time in milliseconds, `null` when the timer is hidden
+  or unknown. When the lock is frozen, it is the remaining time at the moment
+  it was frozen
+* `timerHidden`, `frozen`: to display "Time hidden" or "Frozen" instead of a countdown
+* `lockCreation`: result of the last lock creation requested with
+  `/chasterLock` or `/chasterSelfLock`
+* `keyholderOffer`: result of the last keyholder offer (`/chasterSelfLock`)
+* `lastUpdate`: diagnostics of the last poll of the Chaster.app locks:
+  `httpCode` (200 when it worked) and `at`, its date in epoch milliseconds
+
+`lockCreation` and `keyholderOffer` are objects:
+
+```json
+{ "status": "error", "message": "Template not found" }
+```
+
+`status` is `idle` (nothing requested), `pending`, `ok` or `error`.
+`message` is a short explanation when `status` is `error`, `null` otherwise.
+
+The values are refreshed every 500 ms by the main loop.
+
+### Start a lock from a template
+
+`POST /chasterSelfLock` starts a self-lock (no keyholder) from one of your
+own Chaster.app shared locks used as a template:
+
+```json
+{
+  "sharedLock": "64f0c2a1b2c3d4e5f6a7b8c9",
+  "duration": 7200,
+  "offerToKeyholder": true,
+  "keyholder": "username",
+  "permissions": "trusted_keyholder"
+}
+```
+
+* `sharedLock` (required): id of the shared lock used as a template
+* `duration` (required): exact lock duration in seconds, from 60 to 2592000 (30 days)
+* `offerToKeyholder` (optional, default `false`): send a keyholding offer
+  once the lock is created. The keyholder still has to accept it in Chaster.app
+* `keyholder` (optional): username to offer the lock to, instead of the one
+  set with `/config`
+* `permissions` (optional): `standard`, `trusted_keyholder` or `full_trust`,
+  instead of the one set with `/config`. The permissions of a self-lock cannot
+  be changed after its creation
+
+The request body must be sent with `Content-Type: application/json`.
+The box answers `202` and creates the lock in the background: follow
+`lockCreation` and `keyholderOffer` in `/getChasterInfo`. It answers `400`
+for an invalid value and `409` when the box is already locked or a lock
+creation is in progress.
+
+What is copied from the template: the extensions, the timer visibility, the
+history time visibility and the emergency unlock setting ("wearer choice" is
+copied as enabled). The template durations and dates are ignored, the lock is
+always created with `allowSessionOffer` (so it can still be offered later from
+Chaster.app), and bondage templates are refused.
+
+The lock is created with `POST /locks` of the Chaster API: it is not linked
+to the shared lock in Chaster.app.
+
+### Templates
+
+`GET /getSharedLocks` lists your active shared locks having the tag
+`Control` (case ignored):
+
+```json
+{
+  "updatedAt": 1765000000000,
+  "sharedLocks": [
+    { "_id": "64f0c2a1b2c3d4e5f6a7b8c9", "name": "Weekend", "minDuration": 3600, "maxDuration": 86400 }
+  ]
+}
+```
+
+The list is fetched at start-up, then every 10 minutes while the box is free
+(every minute after a failure). `updatedAt` is the time of the last fetch in
+epoch milliseconds, `null` when it has not been fetched yet.
+`minDuration`/`maxDuration` are the template durations in seconds (`null`
+for a template using dates), only given to pre-fill a duration.
+
+### Configuration
+
+`GET /config` returns the values used when a request does not give them:
+
+```json
+{ "keyholder": "username", "permissions": "trusted_keyholder" }
+```
+
+`POST /config` changes one or both of them (JSON body, `Content-Type:
+application/json`). They are stored in the box preferences. An empty
+`keyholder` removes the default keyholder. The default permissions are
+`trusted_keyholder`.
+
+### Verification picture
+
+`GET /verificationpicture` returns the last verification picture of the
+current lock. The box downloads it from Chaster.app (at start-up and after
+each verification) and keeps it in PSRAM, up to 3 MB: it is downloaded again
+only when the picture changed, and after a restart. The picture is deleted
+when the box becomes free. Without a picture, a 1-pixel image is returned.
+
+### Other changes
+
+`GET /chasterLock` (join someone else's shared lock) now answers `202`
+before the lock is created: follow `lockCreation` in `/getChasterInfo`.
+
+The web pages are stored in SPIFFS: after changing the files of `data/`, the
+SPIFFS image has to be uploaded again.
+
+## Dependencies
+
+The project is known to build with the versions below. Other versions may
+work, but the ones marked as **required** are hard constraints.
+
+### Board and core
+
+| Item | Version | Notes |
+|---|---|---|
+| Board | LilyGo T5-4.7-S3 (ESP32-S3) | |
+| [Arduino ESP32 core](https://github.com/espressif/arduino-esp32) (`esp32:esp32`) | **2.0.17** (required: 2.0.x) | Core 3.x is not supported: the task watchdog API (`esp_task_wdt_init`) changed |
+| PSRAM | **OPI PSRAM** (required) | The build stops with an error if PSRAM is not enabled |
+| Flash size / partition | 16 MB, e.g. `app3M_fat9M_16MB` | The firmware is ~1.4 MB, the web files are stored in SPIFFS |
+
+Example FQBN for `arduino-cli`:
+`esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB`
+
+### Libraries
+
+| Library | Tested version | Notes |
+|---|---|---|
+| [ArduinoJson](https://arduinojson.org/) | **7.4.2** (required: 7.x) | The code uses the v7 API (`JsonDocument`, `add<JsonObject>()`...): ArduinoJson 6 does not compile |
+| [ESP Async WebServer](https://github.com/mathieucarbou/ESPAsyncWebServer) (mathieucarbou fork) | 2.10.8 | |
+| [AsyncTCP](https://github.com/dvarrel/AsyncTCP) | 1.1.4 | Dependency of ESP Async WebServer |
+| [LilyGo-EPD47](https://github.com/Xinyuan-LilyGO/LilyGo-EPD47) | 1.0.1 | e-paper driver (`epd_driver.h`) |
+| [SensorLib](https://github.com/lewisxhe/SensorLib) | 0.3.2 | Dependency of LilyGo-EPD47 |
+| [Button2](https://github.com/LennartHennigs/Button2) | 2.4.1 | Dependency of LilyGo-EPD47 |
+| [RTClib](https://github.com/adafruit/RTClib) | 2.1.4 | DS3231 real time clock |
+| [Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO) | 1.17.4 | Dependency of RTClib |
+| [Bounce2](https://github.com/thomasfredericks/Bounce2) | 2.71 | Button and lid debouncing |
+
+`WiFi`, `WiFiClientSecure`, `HTTPClient`, `ESPmDNS`, `Preferences` and `SPIFFS`
+come with the ESP32 core.
 
 ## Build
- * Copy the file lockbox.h.dist to lockbox.h and set your wifi credentials
- * Compile and upload the code using Arduino IDE
+ * Copy the file lockbox.h.dist to secrets.h and set your wifi credentials,
+   your Chaster.app application id and secret, the lock name and the host name
+ * In your Chaster.app developer application, allow the redirect URIs
+   `http://<HOSTNAME>.local/callback` and `http://<IP of the box>/callback`
+   (the callback is built from the address used to open `/auth`)
+ * Compile and upload the code using Arduino IDE, or with arduino-cli:
+   `arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB" .`
+ * Keep `DEBUG` set to `0` in `debug.h` for production builds
  * Upload the web file to the ESP32 using the method described here (Arduino IDE 1.8 needed): https://randomnerdtutorials.com/install-esp32-filesystem-uploader-arduino-ide/
  * Have fun
 

@@ -1,11 +1,15 @@
 #pragma once
+#include "debug.h"
 #include "epd_driver.h"
 #include <esp_adc_cal.h>
 //fonts
+#include "Fonts/opensans8.h"
 #include "Fonts/opensans12.h"
 //#include "Fonts/opensans12b.h"
+#include "Fonts/opensans16.h"
 #include "Fonts/opensans18.h"
 #include "Fonts/opensans18b.h"
+#include "Fonts/opensans20b.h"
 #include "Fonts/opensans24.h"
 #include "Fonts/opensans24b.h"
 #include "Fonts/opensans32b.h"
@@ -43,6 +47,23 @@ enum alignment
     RIGHT,
     CENTER
 };
+
+// Like drawString, but the baseline only depends on the font (y + ascender),
+// not on the glyphs of the text: lines with and without descenders stay evenly spaced.
+void drawStringFixed(int x, int y, String text, alignment align)
+{
+    char *data = const_cast<char *>(text.c_str());
+    int x1, y1;
+    int w, h;
+    int xx = x, yy = y;
+    get_text_bounds(&currentFont, data, &xx, &yy, &x1, &y1, &w, &h, NULL);
+    if (align == RIGHT)
+        x = x - w;
+    if (align == CENTER)
+        x = x - w / 2;
+    int cursor_y = y + currentFont.ascender;
+    write_string(&currentFont, data, &x, &cursor_y, framebuffer);
+}
 
 void drawString(int x, int y, String text, alignment align)
 {
@@ -120,11 +141,15 @@ void displayInit() {
   framebuffer = (uint8_t *)ps_calloc(sizeof(uint8_t), EPD_WIDTH * EPD_HEIGHT / 2);
   framebytes = (uint8_t *)ps_calloc(sizeof(uint8_t), EPD_WIDTH * EPD_HEIGHT / 16);
   if (!framebuffer || !framebytes) {
-    Serial.println("alloc memory failed !!!");
+    LOGLN("alloc memory failed !!!");
     while (1);
   }
   memset(framebuffer, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
   memset(framebytes, 0xFF, EPD_WIDTH * EPD_HEIGHT / 16);
+  epd_poweron();
+  epd_clear(); // Full-screen clear/refresh cycle
+  epd_draw_grayscale_image(epd_full_screen(), framebuffer);
+  epd_poweroff(); // or epd_poweroff_all()
 }
 
 void clearFB(boolean fullClear = false){
@@ -156,15 +181,15 @@ int calculateBatteryPercentage(double v)
 
 void readBat() {
   esp_adc_cal_characteristics_t adc_chars;
-  esp_adc_cal_value_t val_type = esp_adc_cal_characterize(ADC_UNIT_2, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &adc_chars);
+  esp_adc_cal_value_t val_type = esp_adc_cal_characterize(ADC_UNIT_2, ADC_ATTEN_DB_12, ADC_WIDTH_BIT_12, 1100, &adc_chars);
   uint32_t v = esp_adc_cal_raw_to_voltage(analogRead(14), &adc_chars);
   batteryVolt = ((float)v / 1000) * 2;
   batteryPct = calculateBatteryPercentage(batteryVolt);
-  Serial.print("ADC RAW: ");
-  Serial.println(v);
-  Serial.print("Battery voltage: ");
-  Serial.println(batteryVolt);
-  Serial.println(String(batteryPct) + "%");
+  LOG("ADC RAW: ");
+  LOGLN(v);
+  LOG("Battery voltage: ");
+  LOGLN(batteryVolt);
+  LOGLN(String(batteryPct) + "%");
 }
 
 void drawBat(int x, int y, int h) {

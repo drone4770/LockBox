@@ -8,12 +8,14 @@
 //#include <SD.h>
 #include <ESPmDNS.h>
 #include <esp_task_wdt.h>
+#include <atomic>
 
 //#include <Adafruit_GFX.h>
 
-#include "Chasterclient.h"
-#include "ChasterData.h"
+#include "chasterClient.h"
+#include "chasterData.h"
 
+#include "debug.h"
 #include "secrets.h"
 #include "messages.h"
 #include "lockboxDisplay.h"
@@ -36,15 +38,10 @@ Preferences preferences;
 #define LID_PIN 15
 #define TOUCHPIN 10
 
-// serial debug, need BOOT button access to flash if set to 1
-#define DEBUG 0
+// DEBUG and the LOG/LOGLN/LOGF macros are defined in debug.h (DEBUG must stay 0 in production)
 
 #define DISPLAY_DEBUG 0
 
-// Debug logging macros - use LOG/LOGLN/LOGF instead of Serial.print/Serial.println/Serial.printf
-#define LOG(x)       do { if (DEBUG) Serial.print(x); } while(0)
-#define LOGLN(x)     do { if (DEBUG) Serial.println(x); } while(0)
-#define LOGF(fmt, ...) do { if (DEBUG) Serial.printf(fmt, ##__VA_ARGS__); } while(0)
 
 #define SRAM_CS 32
 #define LEDPIN 17
@@ -66,7 +63,13 @@ boolean blinkOpen = false;
 unsigned long timeBlinkOpenOff = 5000;
 unsigned long timeBlinkOpenOn = 500;
 unsigned long lastBlinkOpen = millis();
-unsigned long lastUpdate = millis();
+// Timers: always compare elapsed times, "millis() - last >= interval".
+// This stays correct when millis() wraps around to 0 after ~49.7 days,
+// unlike "last + interval < millis()".
+unsigned long lastUpdate = 0;
+unsigned long updateInterval = 0;  // 0: update as soon as possible
+int lastUpdateHttpCode = 0;        // result of the last GET /locks, shown by /getChasterInfo
+uint64_t lastUpdateAtMs = 0;       // its date in epoch milliseconds, 0 if the clock is not set
 boolean lidOpen = false;
 int rtcFound = 0;
 int needAdjust = 0;
@@ -84,6 +87,7 @@ String lastModeString = "";
 String message = "";
 String chasterLock = "";
 ChasterAuth auth;
+String savedRefreshToken = "";  // refresh token currently stored in preferences
 ChasterData data;
 ChasterClient cclient;
 String lockCode = "";
@@ -92,7 +96,8 @@ boolean lastCanOpen = false;
 boolean getVerificationPicture = false;
 boolean hasPicture = false;
 boolean wasVerify = false;
-unsigned long downloadPictureTimer = 0;
+unsigned long downloadPictureRequestedAt = 0;  // the picture is fetched 30 s after this
+#define DOWNLOAD_PICTURE_DELAY_MS 30000UL
 unsigned long authTimer = 0;
 boolean waitingForAuth = false;
 
@@ -101,8 +106,70 @@ uint8_t nowifi_count = 0;
 String lastTimeSpent = "";
 String lastTaskList = "";
 
-String newSharedLock = "";
-String newSharedLockPwd = "";
+
+// --- Requests coming from the web server ---------------------------------
+// ESPAsyncWebServer handlers run in the async_tcp task, in parallel with loop().
+// They must not draw on the screen, use the HTTP client or modify Strings used
+// by loop(): they only set these flags, and loop() does the actual work.
+std::atomic<bool> restartRequested(false);
+std::atomic<bool> refreshScreenRequested(false);
+std::atomic<bool> authRefusedWhileLocked(false);
+std::atomic<bool> newLockRequested(false);
+String requestedSharedLock = "";     // written by the handler before newLockRequested is set
+String requestedSharedLockPwd = "";
+
+// Self-lock started from one of the user's shared locks used as a template.
+// The handler writes the values below, then sets selfLockRequested.
+std::atomic<bool> selfLockRequested(false);
+String requestedSelfLockTemplate = "";
+uint32_t requestedSelfLockDuration = 0;   // seconds
+bool requestedSelfLockOffer = false;
+String requestedSelfLockKeyholder = "";
+String requestedSelfLockPermissions = "";
+#define SELF_LOCK_MIN_DURATION_S 60UL
+#define SELF_LOCK_MAX_DURATION_S (30UL * 24UL * 3600UL)  // 30 days
+#define TEMPLATE_TAG "Control"                           // only the shared locks with this tag are listed
+#define SHARED_LOCKS_REFRESH_MS 600000UL                 // 10 minutes, while the box is free
+#define SHARED_LOCKS_RETRY_MS 60000UL                    // after a failed refresh
+unsigned long lastSharedLocksFetch = 0;
+unsigned long sharedLocksInterval = 0;                   // 0: as soon as possible
+
+// Configuration stored in preferences, changed by POST /config.
+// The handler writes the pending values, then sets configUpdateRequested.
+#define DEFAULT_PERMISSIONS "trusted_keyholder"
+String cfgKeyholder = "";
+String cfgPermissions = DEFAULT_PERMISSIONS;
+std::atomic<bool> configUpdateRequested(false);
+bool pendingCfgSetKeyholder = false;
+String pendingCfgKeyholder = "";
+bool pendingCfgSetPermissions = false;
+String pendingCfgPermissions = "";
+
+// Result of the last lock creation and keyholder offer, shown by /getChasterInfo.
+// The handlers only set PENDING / IDLE when they accept a request; the messages
+// are written by loop() only.
+typedef enum {
+  OP_IDLE,
+  OP_PENDING,
+  OP_OK,
+  OP_ERROR
+} opStatusType;
+const char *OP_STATUS_NAMES[] = { "idle", "pending", "ok", "error" };
+std::atomic<uint8_t> lockCreationStatus(OP_IDLE);
+std::atomic<uint8_t> keyholderOfferStatus(OP_IDLE);
+String lockCreationMessage = "";
+String keyholderOfferMessage = "";
+
+// Values read by the web handlers, copied by loop() under webStateMutex
+SemaphoreHandle_t webStateMutex = NULL;
+String webStateString = "";
+std::shared_ptr<StoredImage> webVerificationPicture;  // nullptr when there is no picture to show
+String webChasterInfo = "";          // JSON answer of /getChasterInfo
+String webSharedLocks = "";          // JSON answer of /getSharedLocks, "" until the first fetch
+String webConfig = "";               // JSON answer of GET /config
+String webCfgKeyholder = "";         // copies of the configuration for the handlers
+String webCfgPermissions = DEFAULT_PERMISSIONS;
+unsigned long lastWebStateUpdate = 0;
 
 unsigned long lastTouchCheck = 0;
 bool keyInBox = false;
@@ -117,6 +184,58 @@ typedef enum {
 } lockModeType;
 
 lockModeType lockMode = FREE;
+
+// --- Validation of the values received by the web API ----------------------
+// Chaster ids (used in URL paths): letters and digits only
+bool isValidChasterId(const String &s) {
+  if (s.length() == 0 || s.length() > 64) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    if (!isalnum((unsigned char)s[i])) return false;
+  }
+  return true;
+}
+
+bool isValidUsername(const String &s) {
+  if (s.length() == 0 || s.length() > 40) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (!isalnum((unsigned char)c) && c != '_' && c != '-' && c != '.') return false;
+  }
+  return true;
+}
+
+// Permission presets accepted for the self-locks ("custom" is not supported)
+bool isValidPermissionsPreset(const String &s) {
+  return s == "standard" || s == "trusted_keyholder" || s == "full_trust";
+}
+
+// Collects a JSON request body, possibly received in several chunks. The buffer
+// is freed by ESPAsyncWebServer with the request.
+#define MAX_JSON_BODY 512
+void collectJsonBody(AsyncWebServerRequest *request, uint8_t *bodyData, size_t len, size_t index, size_t total) {
+  if (total == 0 || total > MAX_JSON_BODY) return;  // rejected by parseJsonBody()
+  if (index == 0 && request->_tempObject == NULL) {
+    request->_tempObject = calloc(total + 1, 1);  // zero filled: always terminated
+  }
+  char *buf = (char *)request->_tempObject;
+  if (buf == NULL || index + len > total) return;
+  memcpy(buf + index, bodyData, len);
+}
+
+// Parses the body collected by collectJsonBody(). Sends a 400 and returns false
+// when it is missing, too large or not a JSON object.
+bool parseJsonBody(AsyncWebServerRequest *request, JsonDocument &doc) {
+  const char *buf = (const char *)request->_tempObject;
+  if (buf == NULL) {
+    request->send(400, "text/plain", "Missing or too large JSON body");
+    return false;
+  }
+  if (deserializeJson(doc, buf) || !doc.is<JsonObject>()) {
+    request->send(400, "text/plain", "Invalid JSON body");
+    return false;
+  }
+  return true;
+}
 
 RTC_DS3231 rtc;
 
@@ -136,12 +255,12 @@ String processor(const String &var) {
 void adjustNTP() {
   struct tm nowntp;
   if (!getLocalTime(&nowntp)) {
-    Serial.println("Failed to obtain time");
+    LOGLN("Failed to obtain time");
   }
-  Serial.print("Time Adjust: ");
-  Serial.println(&nowntp, "%A, %B %d %Y %H:%M:%S");
-  Serial.print("nowntp.tm_year:");
-  Serial.println(nowntp.tm_year);
+  LOG("Time Adjust: ");
+  if (DEBUG) Serial.println(&nowntp, "%A, %B %d %Y %H:%M:%S");
+  LOG("nowntp.tm_year:");
+  LOGLN(nowntp.tm_year);
   if (nowntp.tm_year >= 122) {
     rtc.adjust(DateTime(nowntp.tm_year - 100, nowntp.tm_mon + 1, nowntp.tm_mday, nowntp.tm_hour, nowntp.tm_min, nowntp.tm_sec));
     summerTime(DateTime(nowntp.tm_year - 100, nowntp.tm_mon + 1, nowntp.tm_mday, nowntp.tm_hour, nowntp.tm_min, nowntp.tm_sec));
@@ -158,7 +277,7 @@ DateTime getTime() {
   } else if (wifiConnected) {
     struct tm nowntp;
     if (!getLocalTime(&nowntp) || nowntp.tm_year < 122) {
-      Serial.println("Failed to obtain time");
+      LOGLN("Failed to obtain time");
       now = DateTime(2000, 1, 1, 0, 0, 0);
     } else {
       now = DateTime(nowntp.tm_year - 100, nowntp.tm_mon + 1, nowntp.tm_mday, nowntp.tm_hour, nowntp.tm_min, nowntp.tm_sec);
@@ -169,6 +288,9 @@ DateTime getTime() {
   return now;
 }
 
+// European summer time, "now" being UTC (RTC and NTP are kept in UTC):
+// it starts on the last Sunday of March and ends on the last Sunday of October,
+// both at 01:00 UTC (02:00 -> 03:00 CET in March, 03:00 -> 02:00 CEST in October).
 void summerTime(DateTime now) {
   uint8_t last_sunday_march = 0;
   uint8_t day = 31;
@@ -190,14 +312,14 @@ void summerTime(DateTime now) {
       day--;
     }
   }
-  DateTime start_dst = DateTime(now.year(), 3, last_sunday_march, 3, 0, 0);
-  DateTime end_dst = DateTime(now.year(), 10, last_sunday_october, 3, 0, 0);
-  if (now >= start_dst && now <= end_dst) {
+  DateTime start_dst = DateTime(now.year(), 3, last_sunday_march, 1, 0, 0);
+  DateTime end_dst = DateTime(now.year(), 10, last_sunday_october, 1, 0, 0);
+  if (now >= start_dst && now < end_dst) {
     data.gmtplus = 2;
   } else {
     data.gmtplus = 1;
   }
-  Serial.println("gmtplus " + String(data.gmtplus));
+  LOGLN("gmtplus " + String(data.gmtplus));
 }
 
 String modeString() {
@@ -237,8 +359,8 @@ String remainString(DateTime now) {
       remain += FPSTR(MSG_HOURS);
     }
     DateTime ne = now + ts;
-    char newEndStr[23];
-    sprintf(newEndStr, "%s %02d.%02d.%4d at ~%02dh", cclient.dowString(ne.dayOfTheWeek()).c_str(), ne.day(), ne.month(), ne.year(), ne.hour());
+    char newEndStr[32];
+    snprintf(newEndStr, sizeof(newEndStr), "%s %02d.%02d.%4d at ~%02dh", cclient.dowString(ne.dayOfTheWeek()).c_str(), ne.day(), ne.month(), ne.year(), ne.hour());
     remain += FPSTR(MSG_OPEN_PAREN);
     remain += newEndStr;
     remain += FPSTR(MSG_CLOSE_PAREN);
@@ -338,11 +460,71 @@ String timeSpent () {
   return "";
 }
 
+// Habits still to complete, replacing the generic "Complete your habits" home action
+String habitList() {
+  String list;
+  if (!data.habitsLoaded) {
+    // Habit details not available: fall back to the home action title
+    if (data.habitsHomeAction != "") {
+      list += FPSTR(MSG_HABIT_PREFIX);
+      list += data.habitsHomeAction;
+      list += "\n";
+    }
+    return list;
+  }
+  DateTime current = getTime();
+  for (uint8_t i = 0; i < data.habitCount; i++) {
+    if (data.habitStartsAt[i].year() > 2020 && data.habitStartsAt[i] > current) {
+      continue;  // period not started yet
+    }
+    list += FPSTR(MSG_HABIT_PREFIX);
+    list += data.habitLabel[i];
+    if (data.habitRequired[i] > 0) {
+      list += ": ";
+      list += String(data.habitDone[i]);
+      list += "/";
+      list += String(data.habitRequired[i]);
+    }
+    if (data.habitEndsAt[i].year() > 2020 && data.habitEndsAt[i] > current) {
+      TimeSpan ts = data.habitEndsAt[i] - current;
+      list += " (";
+      if (ts.days() > 0) {
+        list += String(ts.days());
+        list += FPSTR(MSG_DAYS);
+        list += String(ts.hours());
+        list += FPSTR(MSG_HOURS);
+      } else if (ts.hours() >= 2) {
+        // Hour precision only, to avoid refreshing the e-paper every minute
+        list += String(ts.hours());
+        list += FPSTR(MSG_HOURS);
+      } else if (ts.hours() > 0) {
+        list += String(ts.hours());
+        list += FPSTR(MSG_HOURS);
+        if (ts.minutes() < 10) list += "0";
+        list += String(ts.minutes());
+      } else {
+        list += String(ts.minutes());
+        list += FPSTR(MSG_MINUTES);
+      }
+      list += FPSTR(MSG_HABIT_LEFT);
+      list += ")";
+    }
+    list += "\n";
+  }
+  return list;
+}
+
 String taskList (DateTime now) {
   String list;
   list.reserve(256);
   LOGF("Year open %d", data.nextOpening.year());
   if (data.isLockActive) {
+    // Selected task not completed/abandoned yet: always on top
+    if (data.currentTask != "") {
+      list += FPSTR(MSG_CURRENT_TASK);
+      list += data.currentTask;
+      list += "\n";
+    }
     if (data.canOpen) {
       list += FPSTR(MSG_HYGIENE_ALLOWED);
     } else if (data.nextOpening.year() > 2020) {
@@ -370,32 +552,51 @@ String taskList (DateTime now) {
     if (data.homeActions != "") {
       list += data.homeActions;
     }
+    list += habitList();
+    if (data.lastWheelResult != "") {
+      list += FPSTR(MSG_LAST_WHEEL);
+      list += data.lastWheelResult;
+      list += "\n";
+    }
   }
   return list;
 }
 
 
+// Keep the boot screen (IP address, mDNS name) visible until the first
+// Chaster data is available, instead of redrawing an empty screen several times.
+#define BOOT_SCREEN_MIN_MS 20000UL   // boot screen shown at least 20 s
+#define BOOT_SCREEN_MAX_MS 90000UL   // and at most 90 s if Chaster does not answer
+bool bootScreenHold = true;
+bool firstChasterUpdateDone = false;
+unsigned long bootScreenStart = 0;
+
+#define BATTERY_AREA_WIDTH 100  // battery icon + "100%" / "4.26V" text, bottom right
+
 void changeModeDisplay(boolean fullClear = false) {
+  if (bootScreenHold) {
+    return;  // the screen is drawn once when the boot screen is released
+  }
   epd_poweron();
   readBat();
   clearFB(fullClear);
 
   setFont(OpenSans48B);
-  drawString(10, 10, lastModeString, LEFT);
+  drawString(10, 15, lastModeString, LEFT);
   setFont(OpenSans12);
-  drawString(EPD_WIDTH-10, 10, String(FPSTR(MSG_LAST_UPDATED)) + currentTimeString() , RIGHT);
+  drawStringFixed(EPD_WIDTH-10, 8, String(FPSTR(MSG_LAST_UPDATED)) + currentTimeString() , RIGHT);
   if (data.isLockActive) {
-    drawString(EPD_WIDTH-10, 40, String(FPSTR(MSG_LOCKED_USER)) + data.wearer , RIGHT);
-    drawString(EPD_WIDTH-10, 70, lastTimeSpent , RIGHT);
+    drawStringFixed(EPD_WIDTH-10, 38, String(FPSTR(MSG_LOCKED_USER)) + data.wearer , RIGHT);
+    drawStringFixed(EPD_WIDTH-10, 68, lastTimeSpent , RIGHT);
   }
-  setFont(OpenSans18B);
-  drawString(10, 105, lastRemainString, LEFT);
-  setFont(OpenSans18B);
+  setFont(OpenSans20B);  // worst case ~910 px wide, fits in the 940 px available
+  drawString(10, 110, lastRemainString, LEFT);
+  setFont(OpenSans20B);
   if (data.isLockActive) {
     if (data.keyholder != "") {
-      drawString(10, 155, String(FPSTR(MSG_LOCKED_BY)) + data.keyholder, LEFT);
+      drawString(10, 163, String(FPSTR(MSG_LOCKED_BY)) + data.keyholder, LEFT);
     } else {
-      drawString(10, 155, FPSTR(MSG_SELF_LOCKED), LEFT);
+      drawString(10, 163, FPSTR(MSG_SELF_LOCKED), LEFT);
     }
   } else {
     hasPicture = false;
@@ -404,8 +605,8 @@ void changeModeDisplay(boolean fullClear = false) {
     setFont(OpenSans18B);
     drawString(10, 210, message, LEFT);
   } else if (data.isLockActive && data.title != "") {
-    setFont(OpenSans18);
-    drawString(10, 220, String(FPSTR(MSG_LOCK_TITLE)) + data.title, LEFT);
+    setFont(OpenSans16);
+    drawString(10, 222, String(FPSTR(MSG_LOCK_TITLE)) + data.title, LEFT);
   }
 
   if (lidOpen && lockMode != FREE && lockMode != ONCE) {
@@ -417,20 +618,24 @@ void changeModeDisplay(boolean fullClear = false) {
     }
   } else if (data.isLockActive && data.toVerify) {
     setFont(OpenSans32B);
-    drawString(10, 270, FPSTR(MSG_VERIFICATION_CODE), LEFT);
+    drawString(10, 275, FPSTR(MSG_VERIFICATION_CODE), LEFT);
     setFont(OpenSans96B);
-    drawString(EPD_WIDTH/2, 370, data.verificationCode, CENTER);
+    // Centered in the area left of the battery indicator, so they do not overlap
+    drawString((EPD_WIDTH - BATTERY_AREA_WIDTH) / 2, 370, data.verificationCode, CENTER);
   } else if (!wifiConnected) {
     setFont(OpenSans24B);
     drawString(10, 260, wl_status_to_string(WiFi.status()), LEFT);
   } else {
     drawRect(10,280, EPD_WIDTH-20, EPD_HEIGHT-290, Black);
-    setFont(OpenSans18);
+    // Smaller font than the rest of the screen to fit one more task (5 lines instead of 4)
+    setFont(OpenSans16);
     drawString(20, 290, lastTaskList, LEFT);
   }
-  setFont(OpenSans12);
+  // Battery: percentage and voltage stacked on two short lines left of the icon
   drawBat(EPD_WIDTH-40, EPD_HEIGHT - 70, 50);
-  drawString(EPD_WIDTH - 55, EPD_HEIGHT- 35, String(batteryPct) + "% - " + String(batteryVolt) + "V", RIGHT);
+  setFont(OpenSans8);
+  drawStringFixed(EPD_WIDTH - 46, EPD_HEIGHT - 65, String(batteryPct) + "%", RIGHT);
+  drawStringFixed(EPD_WIDTH - 46, EPD_HEIGHT - 41, String(batteryVolt) + "V", RIGHT);
   epd_update();
   epd_poweroff();
 }
@@ -453,11 +658,28 @@ void changeMode(lockModeType mode, boolean updateDisplay = true) {
     }
     preferences.putChar("lockmode", (uint8_t)mode);
     LOGF("Status: %s", modeString().c_str());
+    if (lockMode == FREE) {
+      // The session is over: forget its verification picture. A picture being
+      // sent by the web server is freed once its answer is complete.
+      hasPicture = false;
+      data.lastVerificationPicture.reset();
+      data.lastVerificationImageKey = "";
+    }
     if (updateDisplay) changeModeDisplay();
   }
 }
 
 
+
+// Chaster may return a new refresh token each time the session is refreshed:
+// store it, otherwise the box restarts with an outdated token after a reboot.
+void saveRefreshTokenIfChanged() {
+  if (auth.refreshToken != "" && auth.refreshToken != savedRefreshToken) {
+    LOGLN("Saving refresh token in preferences");
+    preferences.putString("cRefreshToken", auth.refreshToken);
+    savedRefreshToken = auth.refreshToken;
+  }
+}
 
 void doChasterAuth() {
   String code = "";
@@ -465,8 +687,10 @@ void doChasterAuth() {
   if (auth.refreshToken == "") {
     if (!waitingForAuth) {
       LOGLN("No refresh token found. Requesting through browser");
-      LOGF("Open browser at http://%s.local\n", HOSTNAME);
-      setMessage(String("connect to \nhttp://") + HOSTNAME + String(".local/auth"), false);
+      String ip = WiFi.localIP().toString();
+      LOGF("Open browser at http://%s.local/auth or http://%s/auth\n", HOSTNAME, ip.c_str());
+      // Two lines only: a third one would overlap the task list frame
+      setMessage(String("Connect: http://") + HOSTNAME + String(".local/auth\nor http://") + ip + String("/auth"), false);
       waitingForAuth = true;
       authTimer = millis();
     }
@@ -475,7 +699,8 @@ void doChasterAuth() {
     code = auth.refreshToken;
     grantType = "refresh_token";
     int tokenRet = cclient.getToken(&auth, grantType, code);
-    LOGF("Refresh token: %s\nAccess Token: %s\n", auth.refreshToken.c_str(), auth.accessToken.c_str());
+    LOGF("Token refresh result: %d\n", tokenRet);
+    saveRefreshTokenIfChanged();
   }
 }
 
@@ -612,7 +837,7 @@ void updateChasterState(DateTime now) {
     wasVerify = true;
   } else if (data.isLockActive && !data.toVerify && wasVerify) {
     getVerificationPicture = true;
-    downloadPictureTimer = millis() + 30000;
+    downloadPictureRequestedAt = millis();
   }
 }
 
@@ -620,19 +845,19 @@ void startScreen() {
   LOGLN("startScreen()");
   displayInit();
 
-  Serial.print("EPD_WIDTH: ");
-  Serial.println(EPD_WIDTH);
-  Serial.print("EPD_HEIGHT: ");
-  Serial.println(EPD_HEIGHT);
+  LOG("EPD_WIDTH: ");
+  LOGLN(EPD_WIDTH);
+  LOG("EPD_HEIGHT: ");
+  LOGLN(EPD_HEIGHT);
 
-  Serial.println("ePaper display initialized");
+  LOGLN("ePaper display initialized");
 
   epd_poweron();
   epd_clear();
   setFont(OpenSans24B);
   drawString(20, 20, "LockBox 2", LEFT);
   setFont(OpenSans12);
-  drawString(20, 80, "* v0.1 *", LEFT);
+  drawString(20, 80, "* v0.2 *", LEFT);
   epd_update();
   epd_poweroff();
 }
@@ -658,14 +883,47 @@ void reconnect() {
   }
 }
 
+// mDNS has to be (re)started each time the station gets an IP address,
+// otherwise lockbox2.local stops resolving after a WiFi reconnection.
+volatile bool mdnsRestartNeeded = false;
+
+void onWifiGotIp(WiFiEvent_t event, WiFiEventInfo_t info) {
+  mdnsRestartNeeded = true;  // handled in loop(), not in the WiFi event task
+}
+
+bool startMdns() {
+  MDNS.end();
+  if (!MDNS.begin(HOSTNAME)) {
+    LOGLN("Error starting mDNS");
+    return false;
+  }
+  MDNS.addService("http", "tcp", 80);
+  LOGLN("mDNS started, port 80 published");
+  return true;
+}
+
+// Add a line to the boot screen without clearing it
+void drawBootLine(int y, String text) {
+  epd_poweron();
+  setFont(OpenSans18);
+  drawString(20, y, text, LEFT);
+  epd_update();
+  epd_poweroff();
+}
+
 void startWifi() {
   LOGLN("startWifi");
   int tries = 0;
   wifiConnected = false;
+  WiFi.setHostname(HOSTNAME);  // must be set before WiFi.mode() / WiFi.begin()
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);        // modem sleep drops multicast packets, breaking mDNS
+  WiFi.setAutoReconnect(true);
+  WiFi.onEvent(onWifiGotIp, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.begin(wifissid, wifipassword);
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
-    if (++tries > 5) break;
+    if (++tries > 20) break;  // up to 10 seconds
   }
   // Print local IP address and start web server
   epd_poweron();
@@ -682,30 +940,122 @@ void startWifi() {
   epd_poweroff();
 }
 
+// Copy a value shared with the web handlers, under the mutex
+String webStateCopy(const String &value) {
+  String copy;
+  if (webStateMutex != NULL && xSemaphoreTake(webStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    copy = value;
+    xSemaphoreGive(webStateMutex);
+  }
+  return copy;
+}
+
+// Called from loop(): publish the values read by the web handlers
+// JSON for /getChasterInfo. Built in loop() because it needs the RTC (I2C),
+// which must not be used from the web server task.
+// remainingMs is null when the timer is hidden or unknown; when the lock is
+// frozen it is the remaining time at the moment it was frozen.
+// Adds {"status": ..., "message": ...} for an asynchronous operation
+void addOpStatus(JsonObject obj, uint8_t status, const String &msg) {
+  obj["status"] = OP_STATUS_NAMES[status <= OP_ERROR ? status : OP_IDLE];
+  if (status == OP_ERROR && msg != "") {
+    obj["message"] = msg;
+  } else {
+    obj["message"] = nullptr;
+  }
+}
+
+String chasterInfoJson() {
+  bool active = data.isLockActive;
+  bool timerHidden = active && !data.displayRemainingTime;
+  bool frozen = active && data.frozen;
+
+  JsonDocument doc;
+  doc["active"] = active;
+  if (active && data.startedAtMs > 0) {
+    doc["startedAt"] = data.startedAtMs;
+  } else {
+    doc["startedAt"] = nullptr;
+  }
+  doc["remainingMs"] = nullptr;
+  if (active && !timerHidden && data.hasEndDate) {
+    DateTime ref = frozen ? data.frozenAt : getTime();
+    if (ref.year() >= 2022) {  // otherwise the clock is not set yet
+      int64_t diff = (int64_t)data.endDateTime.unixtime() - (int64_t)ref.unixtime();
+      if (diff < 0) diff = 0;
+      doc["remainingMs"] = diff * 1000LL;
+    }
+  }
+  doc["timerHidden"] = timerHidden;
+  doc["frozen"] = frozen;
+  addOpStatus(doc["lockCreation"].to<JsonObject>(), lockCreationStatus, lockCreationMessage);
+  addOpStatus(doc["keyholderOffer"].to<JsonObject>(), keyholderOfferStatus, keyholderOfferMessage);
+  // Diagnostics: result and date of the last GET /locks
+  doc["lastUpdate"]["httpCode"] = lastUpdateHttpCode;
+  if (lastUpdateAtMs > 0) {
+    doc["lastUpdate"]["at"] = lastUpdateAtMs;
+  } else {
+    doc["lastUpdate"]["at"] = nullptr;
+  }
+
+  String json;
+  serializeJson(doc, json);
+  return json;
+}
+
+// JSON for GET /config
+String configJson() {
+  JsonDocument doc;
+  doc["keyholder"] = cfgKeyholder;
+  doc["permissions"] = cfgPermissions;
+  String json;
+  serializeJson(doc, json);
+  return json;
+}
+
+void publishWebState() {
+  String state = getStateString();
+  std::shared_ptr<StoredImage> picture;
+  if (hasPicture && data.isLockActive) {
+    picture = data.lastVerificationPicture;
+  }
+  String info = chasterInfoJson();
+  String config = configJson();
+  if (webStateMutex != NULL && xSemaphoreTake(webStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    webStateString = state;
+    webVerificationPicture = picture;
+    webChasterInfo = info;
+    webConfig = config;
+    webCfgKeyholder = cfgKeyholder;
+    webCfgPermissions = cfgPermissions;
+    xSemaphoreGive(webStateMutex);
+  }
+}
+
 void setup() {
+  webStateMutex = xSemaphoreCreateMutex();
 #if DEBUG
   Serial.begin(115200);
-  Serial.println("setup");
+  LOGLN("setup");
 #endif
 
   if (!rtc.begin()) {
-    Serial.println("Couldn't find RTC");
-    Serial.flush();
+    LOGLN("Couldn't find RTC");
     needAdjust = 0;
   } else {
     rtcFound = 1;
   }
 
   if (rtcFound && rtc.lostPower()) {
-    Serial.println("RTC lost power, let's set the time!");
+    LOGLN("RTC lost power, let's set the time!");
     needAdjust = 1;
   }
 
   DateTime now = getTime();
   summerTime(now);
 
-  Serial.print("now.year(): ");
-  Serial.println(now.year());
+  LOG("now.year(): ");
+  LOGLN(now.year());
   if (rtcFound && now.year() < 2022 || now.year() > 2069) {
     needAdjust = 1;
   }
@@ -715,7 +1065,12 @@ void setup() {
   lockMode = (lockModeType)preferences.getChar("lockmode", 0);
   chasterLock = preferences.getString("chasterLock", "");
   auth.refreshToken = preferences.getString("cRefreshToken", "");
+  savedRefreshToken = auth.refreshToken;
   lockCode = preferences.getString("lockCode", "");
+  cfgKeyholder = preferences.getString("cfgKeyholder", "");
+  cfgPermissions = preferences.getString("cfgPermissions", DEFAULT_PERMISSIONS);
+  if (!isValidUsername(cfgKeyholder)) cfgKeyholder = "";
+  if (!isValidPermissionsPreset(cfgPermissions)) cfgPermissions = DEFAULT_PERMISSIONS;
 
   // Reserve space for strings to prevent heap fragmentation
   message.reserve(256);
@@ -724,6 +1079,8 @@ void setup() {
   lastRemainString.reserve(256);
   lastModeString.reserve(64);
   data.homeActions.reserve(512);
+  data.lastWheelResult.reserve(96);
+  data.currentTask.reserve(96);
   data.unlockReason.reserve(128);
 
   lastModeString = modeString();
@@ -741,8 +1098,8 @@ void setup() {
   if (debouncerLid.read() == HIGH) {
     lidOpen = true;
   }
-  Serial.print("Initial Status: ");
-  Serial.println(modeString());
+  LOG("Initial Status: ");
+  LOGLN(modeString());
 
   //for wifi test
   pinMode(outputrelay, OUTPUT);
@@ -753,30 +1110,30 @@ void setup() {
 
 
   startWifi();
-  Serial.println("Wifi started");
+  LOGLN("Wifi started");
 
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServerValue);
-  Serial.println("time configured");
+  LOGLN("time configured");
 
-  if (!MDNS.begin(HOSTNAME)) {
-    Serial.println("Error starting mDNS");
-    return;
+  // Do not abort setup() if mDNS fails: it is retried on the next IP event
+  if (WiFi.status() == WL_CONNECTED) {
+    if (startMdns()) {
+      drawBootLine(240, String("mDNS: http://") + HOSTNAME + ".local");
+    } else {
+      drawBootLine(240, "mDNS: FAILED");
+    }
+    mdnsRestartNeeded = false;
   }
-  Serial.println("MDNS Started");
-
-  MDNS.addService("http", "tcp", 80);
-
-  Serial.println("added MDNS port 80");
 
 
   if (!SPIFFS.begin(true)) {
-    Serial.println("An Error has occurred while mounting SPIFFS");
+    LOGLN("An Error has occurred while mounting SPIFFS");
     return;
   }
 
-  Serial.println("SPIFFS Started");
+  LOGLN("SPIFFS Started");
 
-  Serial.println("RefreshToken from memory: " + auth.refreshToken);
+  LOGLN(auth.refreshToken != "" ? "Refresh token found in preferences" : "No refresh token in preferences");
 
   // Route for root / web page
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -785,18 +1142,37 @@ void setup() {
   server.on("/index.html", HTTP_GET, [](AsyncWebServerRequest *request) {
       request->send(SPIFFS, "/index.html", String(), false, processor);
     });
+  // Static files are sent as-is: the template processor would treat the text
+  // between two '%' (e.g. "width: 20%; ... width: 60%") as a placeholder and remove it.
   server.on("/lockbox.js", HTTP_GET, [](AsyncWebServerRequest *request) {
-      request->send(SPIFFS, "/lockbox.js", String(), false, processor);
+      request->send(SPIFFS, "/lockbox.js", "application/javascript");
     });
   server.on("/lockbox.css", HTTP_GET, [](AsyncWebServerRequest *request) {
-      request->send(SPIFFS, "/lockbox.css", String(), false, processor);
+      request->send(SPIFFS, "/lockbox.css", "text/css");
     });
+  // Last verification picture, downloaded by the box: no Chaster login needed
   server.on("/verificationpicture", HTTP_GET, [](AsyncWebServerRequest *request) {
-      if (hasPicture && data.isLockActive) {
-        request->redirect(data.lastVerificationImage);
-      } else {
-        request->send(SPIFFS, "/pixel.png", "image/png");
+      std::shared_ptr<StoredImage> picture;
+      if (webStateMutex != NULL && xSemaphoreTake(webStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        picture = webVerificationPicture;
+        xSemaphoreGive(webStateMutex);
       }
+      if (!picture) {
+        request->send(SPIFFS, "/pixel.png", "image/png");
+        return;
+      }
+      // The lambda keeps its own reference: the picture stays valid until the
+      // answer is sent, even if loop() stores a newer one in the meantime.
+      AsyncWebServerResponse *response = request->beginResponse(
+        picture->contentType, picture->size,
+        [picture](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+          if (index >= picture->size) return 0;
+          size_t n = min(maxLen, picture->size - index);
+          memcpy(buffer, picture->bytes + index, n);
+          return n;
+        });
+      response->addHeader("Cache-Control", "no-store");
+      request->send(response);
     });
   server.on("/screenimage", HTTP_GET, [](AsyncWebServerRequest *request) {
       AsyncWebServerResponse *response = request->beginResponse_P(200, "image/x-icon", getImageBits(), EPD_WIDTH * EPD_HEIGHT / 16);
@@ -804,94 +1180,247 @@ void setup() {
     });
 
   server.on("/restart", HTTP_GET, [](AsyncWebServerRequest *request) {
-      Serial.println("Web server got request for /restart");
+      LOGLN("Web server got request for /restart");
       request->send(200, "text/plain", "restart");
-      delay(500);
-      ESP.restart();
+      restartRequested = true;  // done in loop(), once the answer is sent
     });
 
   server.on("/isAlive", HTTP_GET, [](AsyncWebServerRequest *request) {
-      Serial.println("Web server got request for /isAlive");
-      request->send(200, "text/plain", getStateString());
+      request->send(200, "text/plain", webStateCopy(webStateString));
     });
 
   server.on("/getState", HTTP_GET, [](AsyncWebServerRequest *request) {
-      //Serial.println("Web server got request for /getState");
-      request->send(200, "text/plain", getStateString());
+      request->send(200, "text/plain", webStateCopy(webStateString));
+    });
+
+  // Lock timing as JSON: {"active","startedAt" (epoch ms),"remainingMs" (null if hidden),"timerHidden","frozen"}
+  server.on("/getChasterInfo", HTTP_GET, [](AsyncWebServerRequest *request) {
+      String json = webStateCopy(webChasterInfo);
+      if (json == "") {
+        json = "{\"active\":false,\"startedAt\":null,\"remainingMs\":null,\"timerHidden\":false,\"frozen\":false}";
+      }
+      request->send(200, "application/json", json);
     });
   server.on("/refreshScreen", HTTP_GET, [](AsyncWebServerRequest *request) {
-      //Serial.println("Web server got request for /getState");
-      changeModeDisplay(true);
-      request->send(200, "text/plain", getStateString());
+      refreshScreenRequested = true;
+      request->send(200, "text/plain", webStateCopy(webStateString));
     });
 
   server.on("/downloadVerificationPicture", HTTP_GET, [](AsyncWebServerRequest *request) {
-      //Serial.println("Web server got request for /getState");
       getVerificationPicture = true;
-      request->send(200, "text/plain", getStateString());
+      request->send(200, "text/plain", webStateCopy(webStateString));
     });
 
   server.on("/auth", HTTP_GET, [](AsyncWebServerRequest *request) {
-      preferences.putString("cRefreshToken", "");
       if (lockMode != LOCKED || waitingForAuth) {
+        // Only forget the stored token when a new authentication is allowed
+        preferences.putString("cRefreshToken", "");
         cclient.chasterAuth(request);
       } else {
-        setMessage("Cannot re-authenticate while locked", true);
+        authRefusedWhileLocked = true;
+        request->send(403, "text/plain", "Cannot re-authenticate while locked");
       }
     });
   server.on("/callback", HTTP_GET, [](AsyncWebServerRequest *request) {
-      cclient.chasterAuthCallback(&auth, request);
+      // Only checks the request and stores the code: the token request is done in loop()
+      cclient.chasterAuthCallback(request);
     });
 
   server.on("/chasterLock", HTTP_GET, [](AsyncWebServerRequest *request) {
-      Serial.println("Web server got request for /chasterLock");
-      if (lockMode != LOCKED) {
-        if (request->hasParam("sharedlock")) {
-          newSharedLock = request->getParam("sharedlock")->value();
-          // Validate input length
-          if (newSharedLock.length() == 0 || newSharedLock.length() > 64) {
-            request->send(400, "text/plain", "Invalid sharedlock");
-            return;
-          }
-        } else {
-          request->send(400, "text/plain", "Bad Request");
+      LOGLN("Web server got request for /chasterLock");
+      if (lockMode == LOCKED) {
+        request->send(500, "text/plain", "Already locked");
+        return;
+      }
+      if (lockCreationStatus == OP_PENDING) {
+        request->send(409, "text/plain", "A lock creation is already in progress");
+        return;
+      }
+      if (!request->hasParam("sharedlock")) {
+        request->send(400, "text/plain", "Bad Request");
+        return;
+      }
+      // Validate into local variables first: rejected values must never be used
+      String sharedLock = request->getParam("sharedlock")->value();
+      if (sharedLock.length() == 0 || sharedLock.length() > 64) {
+        request->send(400, "text/plain", "Invalid sharedlock");
+        return;
+      }
+      String password = "";
+      if (request->hasParam("password")) {
+        password = request->getParam("password")->value();
+        if (password.length() > 64) {
+          request->send(400, "text/plain", "Invalid password");
           return;
         }
-        if (request->hasParam("password")) {
-          newSharedLockPwd = request->getParam("password")->value();
-          // Validate password length
-          if (newSharedLockPwd.length() > 64) {
-            request->send(400, "text/plain", "Invalid password");
-            return;
-          }
-        } else {
-          newSharedLockPwd = "";
-        }
-        request->send(200, "text/plain", "Locked");
-      } else {
-        request->send(500, "text/plain", "Already locked");
       }
+      requestedSharedLock = sharedLock;
+      requestedSharedLockPwd = password;
+      keyholderOfferStatus = OP_IDLE;
+      lockCreationStatus = OP_PENDING;
+      newLockRequested = true;  // loop() reads the strings only after this flag is set
+      // The lock is created by loop(): the result is in /getChasterInfo (lockCreation)
+      request->send(202, "text/plain", "Lock creation started");
     });
 
-  Serial.println("Web routes defined");
+  // Self-lock from one of the user's shared locks (template) with an exact duration.
+  // JSON body: {"sharedLock": id, "duration": seconds, "offerToKeyholder": bool,
+  //             "keyholder": username, "permissions": preset}
+  server.on("/chasterSelfLock", HTTP_POST, [](AsyncWebServerRequest *request) {
+      LOGLN("Web server got request for /chasterSelfLock");
+      if (lockMode == LOCKED) {
+        request->send(409, "text/plain", "Already locked");
+        return;
+      }
+      if (lockCreationStatus == OP_PENDING) {
+        request->send(409, "text/plain", "A lock creation is already in progress");
+        return;
+      }
+      JsonDocument doc;
+      if (!parseJsonBody(request, doc)) {
+        return;
+      }
+      // Validate into local variables first: rejected values must never be used
+      String sharedLock = doc["sharedLock"] | "";
+      if (!isValidChasterId(sharedLock)) {
+        request->send(400, "text/plain", "Invalid sharedLock");
+        return;
+      }
+      if (!doc["duration"].is<uint32_t>()) {
+        request->send(400, "text/plain", "Invalid duration: integer number of seconds expected");
+        return;
+      }
+      uint32_t duration = doc["duration"];
+      if (duration < SELF_LOCK_MIN_DURATION_S || duration > SELF_LOCK_MAX_DURATION_S) {
+        request->send(400, "text/plain", "Invalid duration: between 60 and 2592000 seconds (30 days)");
+        return;
+      }
+      if (!doc["offerToKeyholder"].isNull() && !doc["offerToKeyholder"].is<bool>()) {
+        request->send(400, "text/plain", "Invalid offerToKeyholder");
+        return;
+      }
+      bool offer = doc["offerToKeyholder"] | false;
+      String keyholder = "";
+      if (!doc["keyholder"].isNull()) {
+        keyholder = doc["keyholder"] | "";
+        if (keyholder != "" && !isValidUsername(keyholder)) {
+          request->send(400, "text/plain", "Invalid keyholder");
+          return;
+        }
+      }
+      if (offer && keyholder == "") {
+        keyholder = webStateCopy(webCfgKeyholder);
+        if (keyholder == "") {
+          request->send(400, "text/plain", "No keyholder given or configured");
+          return;
+        }
+      }
+      String permissions = "";
+      if (!doc["permissions"].isNull()) {
+        permissions = doc["permissions"] | "";
+        if (!isValidPermissionsPreset(permissions)) {
+          request->send(400, "text/plain", "Invalid permissions: standard, trusted_keyholder or full_trust");
+          return;
+        }
+      } else {
+        permissions = webStateCopy(webCfgPermissions);
+        if (!isValidPermissionsPreset(permissions)) {
+          permissions = DEFAULT_PERMISSIONS;
+        }
+      }
+      requestedSelfLockTemplate = sharedLock;
+      requestedSelfLockDuration = duration;
+      requestedSelfLockOffer = offer;
+      requestedSelfLockKeyholder = keyholder;
+      requestedSelfLockPermissions = permissions;
+      keyholderOfferStatus = OP_IDLE;
+      lockCreationStatus = OP_PENDING;
+      selfLockRequested = true;  // loop() reads the values only after this flag is set
+      request->send(202, "text/plain", "Lock creation started");
+    }, nullptr, collectJsonBody);
+
+  server.on("/getSharedLocks", HTTP_GET, [](AsyncWebServerRequest *request) {
+      String json = webStateCopy(webSharedLocks);
+      if (json == "") {
+        json = "{\"updatedAt\":null,\"sharedLocks\":[]}";  // not fetched yet
+      }
+      request->send(200, "application/json", json);
+    });
+
+  server.on("/config", HTTP_GET, [](AsyncWebServerRequest *request) {
+      request->send(200, "application/json", webStateCopy(webConfig));
+    });
+
+  // JSON body: {"keyholder": username or "" (no default keyholder), "permissions": preset}
+  server.on("/config", HTTP_POST, [](AsyncWebServerRequest *request) {
+      LOGLN("Web server got request for POST /config");
+      if (configUpdateRequested) {
+        request->send(409, "text/plain", "A configuration change is already in progress");
+        return;
+      }
+      JsonDocument doc;
+      if (!parseJsonBody(request, doc)) {
+        return;
+      }
+      bool setKeyholder = !doc["keyholder"].isNull();
+      bool setPermissions = !doc["permissions"].isNull();
+      if (!setKeyholder && !setPermissions) {
+        request->send(400, "text/plain", "Nothing to change: keyholder and/or permissions expected");
+        return;
+      }
+      String keyholder = doc["keyholder"] | "";
+      if (setKeyholder && (!doc["keyholder"].is<const char *>() || (keyholder != "" && !isValidUsername(keyholder)))) {
+        request->send(400, "text/plain", "Invalid keyholder");
+        return;
+      }
+      String permissions = doc["permissions"] | "";
+      if (setPermissions && !isValidPermissionsPreset(permissions)) {
+        request->send(400, "text/plain", "Invalid permissions: standard, trusted_keyholder or full_trust");
+        return;
+      }
+      pendingCfgSetKeyholder = setKeyholder;
+      pendingCfgKeyholder = keyholder;
+      pendingCfgSetPermissions = setPermissions;
+      pendingCfgPermissions = permissions;
+      configUpdateRequested = true;  // loop() reads the values only after this flag is set
+      request->send(202, "text/plain", "Configuration change accepted");
+    }, nullptr, collectJsonBody);
+
+  LOGLN("Web routes defined");
 
   // Start server
   server.begin();
 
-  Serial.println("Server started");
+  LOGLN("Server started");
 
   // Initialize watchdog timer (30 seconds)
-  esp_task_wdt_init(30, true);
+  // 60 s: the slowest request (lock creation) can take up to ~45 s, see chasterClient.cpp
+  esp_task_wdt_init(60, true);
   esp_task_wdt_add(NULL);
 
-  Serial.println("Setup finished");
-  changeModeDisplay();
+  LOGLN("Setup finished");
+  bootScreenStart = millis();
+  drawBootLine(300, "Waiting for Chaster...");
+  publishWebState();  // so that /getState answers right after boot
 
   getVerificationPicture = true;
-  downloadPictureTimer = millis() + 30000;
+  downloadPictureRequestedAt = millis();
 }
 
 void loop() {
+  if (mdnsRestartNeeded && WiFi.status() == WL_CONNECTED) {
+    mdnsRestartNeeded = false;
+    startMdns();
+  }
+  if (bootScreenHold) {
+    unsigned long elapsed = millis() - bootScreenStart;
+    if ((firstChasterUpdateDone && elapsed > BOOT_SCREEN_MIN_MS)
+        || waitingForAuth              // the auth URL has to be displayed
+        || elapsed > BOOT_SCREEN_MAX_MS) {
+      bootScreenHold = false;
+      changeModeDisplay(true);  // single full refresh to remove the boot screen
+    }
+  }
   DateTime now = getTime();
   unsigned long timeNow = now.secondstime();
   unsigned long millisNow = millis();
@@ -903,8 +1432,7 @@ void loop() {
       waitingForAuth = false;
       authTimer = 0;
       if (auth.refreshToken != "") {
-        Serial.println("Saving refresh token in preferences");
-        preferences.putString("cRefreshToken", auth.refreshToken);
+        saveRefreshTokenIfChanged();
         setMessage("");
       }
     } else if (millis() - authTimer > 600000) {  // 10 minutes timeout
@@ -914,7 +1442,7 @@ void loop() {
     }
   }
 
-  if (millis() > lasthourCheck + 60*60*1000 || lastyear != now.year()) {
+  if (millis() - lasthourCheck >= 3600000UL || lastyear != now.year()) {
     lasthourCheck = millis();
     lastyear = now.year();
     if (rtcFound && WiFi.status() == WL_CONNECTED) {
@@ -927,19 +1455,20 @@ void loop() {
     summerTime(now);
     changeModeDisplay(true);
   }
-  if (millis() > lastminuteCheck + 60000) {
+  if (millis() - lastminuteCheck >= 60000UL) {
     lastminuteCheck = millis();
-    Serial.println("New minute");
+    LOGLN("New minute");
+    summerTime(now);  // cheap, so the summer/winter time switch is applied within a minute
     if (!wifiConnected) {
       if (WiFi.status() == WL_CONNECTED) {
         wifiConnected = true;
-        Serial.print("Wifi Now Connected: ");
-        Serial.println(WiFi.localIP());
+        LOG("Wifi Now Connected: ");
+        LOGLN(WiFi.localIP());
         if (auth.refreshToken == "") {
           doChasterAuth();
         }
       } else if (nowifi_count > 15) {
-        Serial.print("Restart ESP");
+        LOG("Restart ESP");
         delay(500);
         ESP.restart();
       } else {
@@ -960,41 +1489,172 @@ void loop() {
     }
   }
 
-  if (newSharedLock != "") {
+  // Requests received by the web server
+  if (restartRequested) {
+    delay(500);  // let the HTTP answer leave
+    ESP.restart();
+  }
+  if (refreshScreenRequested) {
+    refreshScreenRequested = false;
+    changeModeDisplay(true);
+  }
+  if (authRefusedWhileLocked) {
+    authRefusedWhileLocked = false;
+    setMessage("Cannot re-authenticate while locked", true);
+  }
+  if (cclient.hasPendingAuthCode()) {
+    esp_task_wdt_reset();
+    cclient.exchangePendingAuthCode(&auth);
+    saveRefreshTokenIfChanged();
+  }
+
+  if (newLockRequested) {
+    String newSharedLock = requestedSharedLock;
+    String newSharedLockPwd = requestedSharedLockPwd;
+    newLockRequested = false;
     if (lockMode == FREE) {
       setMessage("Creating new Chaster.app Lock", true);
       lockCode = cclient.newlock(&data, &auth, newSharedLock, newSharedLockPwd);
       if (lockCode != "") {
         preferences.putString("lockCode", lockCode);
-        Serial.println("New lock created with code " + lockCode);
+        LOGLN("New lock created");
         changeMode(LOCKED, false);
-        lastUpdate = 0;
+        updateInterval = 0;  // refresh the lock state right away
+        lockCreationMessage = "";
+        lockCreationStatus = OP_OK;
       } else {
+        lockCreationMessage = "Lock creation failed";
+        lockCreationStatus = OP_ERROR;
         setMessage("Failed to create new Chaster.app Lock", true);
       }
+    } else {
+      lockCreationMessage = "The box is not free";
+      lockCreationStatus = OP_ERROR;
     }
-    newSharedLock = "";
   }
 
-  if (lastUpdate + 5000 < millisNow) {
+  if (selfLockRequested) {
+    String templateId = requestedSelfLockTemplate;
+    uint32_t duration = requestedSelfLockDuration;
+    bool offer = requestedSelfLockOffer;
+    String keyholder = requestedSelfLockKeyholder;
+    String permissions = requestedSelfLockPermissions;
+    selfLockRequested = false;
+    if (lockMode == FREE) {
+      setMessage("Creating new Chaster.app Lock", true);
+      String lockId, error;
+      String code = cclient.selfLock(&auth, templateId, duration, permissions, lockId, error);
+      if (code != "") {
+        // Also stored when the result is uncertain (no answer): the next /locks
+        // update decides whether the box is locked.
+        lockCode = code;
+        preferences.putString("lockCode", lockCode);
+        updateInterval = 0;  // refresh the lock state right away
+      }
+      if (code != "" && error == "") {
+        LOGLN("New self-lock created");
+        changeMode(LOCKED, false);
+        lockCreationMessage = "";
+        lockCreationStatus = OP_OK;
+        if (offer) {
+          keyholderOfferStatus = OP_PENDING;
+          String offerError;
+          if (cclient.offerToKeyholder(&auth, lockId, keyholder, offerError)) {
+            keyholderOfferMessage = "";
+            keyholderOfferStatus = OP_OK;
+          } else {
+            keyholderOfferMessage = offerError;
+            keyholderOfferStatus = OP_ERROR;
+            setMessage("Keyholder offer failed", true);
+          }
+        }
+      } else {
+        lockCreationMessage = error;
+        lockCreationStatus = OP_ERROR;
+        if (offer) {
+          keyholderOfferMessage = "Not sent: lock creation failed";
+          keyholderOfferStatus = OP_ERROR;
+        }
+        setMessage("Failed to create new Chaster.app Lock", true);
+      }
+    } else {
+      lockCreationMessage = "The box is not free";
+      lockCreationStatus = OP_ERROR;
+    }
+  }
+
+  if (configUpdateRequested) {
+    if (pendingCfgSetKeyholder) {
+      cfgKeyholder = pendingCfgKeyholder;
+      preferences.putString("cfgKeyholder", cfgKeyholder);
+    }
+    if (pendingCfgSetPermissions) {
+      cfgPermissions = pendingCfgPermissions;
+      preferences.putString("cfgPermissions", cfgPermissions);
+    }
+    configUpdateRequested = false;
+  }
+
+  if (millisNow - lastUpdate >= updateInterval) {
     if (auth.accessToken == "") {
-      Serial.println("need token refresh");
+      LOGLN("need token refresh");
       doChasterAuth();
       lastUpdate = millisNow;
+      updateInterval = 5000;
     } else {
-      Serial.println("update");
+      LOGLN("update");
       int ret = cclient.update(&data, &auth);
+      lastUpdate = millisNow;
+      lastUpdateHttpCode = ret;
+      DateTime updatedAt = getTime();
+      lastUpdateAtMs = updatedAt.year() >= 2022 ? (uint64_t)updatedAt.unixtime() * 1000ULL : 0;
       if (lidOpen || !data.isLockActive || !data.locked) {
-        lastUpdate = millisNow + 25000;
+        updateInterval = 30000;  // nothing urgent: slower polling
       } else {
-        lastUpdate = millisNow;
+        updateInterval = 5000;
       }
       if (ret == 401) {
-        Serial.println("Token expired");
+        LOGLN("Token expired");
         auth.accessToken = "";
       } else {
-        Serial.println("update return code: " + String(ret));
+        LOGLN("update return code: " + String(ret));
+        if (ret == 200) {
+          firstChasterUpdateDone = true;
+          cclient.updateHabits(&data, &auth);  // before the wheel: sets wheelPending
+          cclient.updateLastWheelResult(&data, &auth);
+        }
         updateChasterState(now);
+      }
+    }
+  }
+
+  // Templates offered for a self-lock: only useful while the box is free
+  if (lockMode == FREE && firstChasterUpdateDone && auth.accessToken != ""
+      && millis() - lastSharedLocksFetch >= sharedLocksInterval) {
+    lastSharedLocksFetch = millis();
+    String list;
+    int ret = cclient.fetchTaggedSharedLocks(&auth, TEMPLATE_TAG, list);
+    if (ret == 200) {
+      sharedLocksInterval = SHARED_LOCKS_REFRESH_MS;
+      JsonDocument doc;
+      DateTime nowUtc = getTime();
+      if (nowUtc.year() >= 2022) {
+        doc["updatedAt"] = (uint64_t)nowUtc.unixtime() * 1000ULL;
+      } else {
+        doc["updatedAt"] = nullptr;  // the clock is not set yet
+      }
+      doc["sharedLocks"] = serialized(list);
+      String json;
+      serializeJson(doc, json);
+      if (webStateMutex != NULL && xSemaphoreTake(webStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        webSharedLocks = json;
+        xSemaphoreGive(webStateMutex);
+      }
+    } else {
+      LOGF("Shared locks refresh failed: %d\n", ret);
+      sharedLocksInterval = SHARED_LOCKS_RETRY_MS;
+      if (ret == 401) {
+        auth.accessToken = "";
       }
     }
   }
@@ -1030,7 +1690,7 @@ void loop() {
 
   debouncerLid.update();      // Update the Bounce instance
   if (debouncerLid.fell()) {  // Call code if button transitions from HIGH to LOW
-    Serial.println("Lid Closed");
+    LOGLN("Lid Closed");
     blinkOpen=false;
     lidOpen = false;
     if (data.isLockActive && data.hygieneOpenAllowed == 1) {
@@ -1039,17 +1699,17 @@ void loop() {
       lockCode = cclient.relock(&data, &auth);
       if (lockCode != "") {
         preferences.putString("lockCode", lockCode);
-        Serial.println("Hygiene opening finished with code " + lockCode);
+        LOGLN("Hygiene opening finished, new combination set");
         changeMode(LOCKED, false);
 
       } else {
-        Serial.println("Failed to relock");
+        LOGLN("Failed to relock");
         setMessage("Failed to relock", false);
       }
     }
   }
   if (debouncerLid.rose()) {  // Call code if button transitions from LOW to HIGH
-    Serial.println("Lid Opened");
+    LOGLN("Lid Opened");
     lidOpen = true;
     if (lockMode == ONCE) {
       changeMode(LOCKED);
@@ -1063,12 +1723,12 @@ void loop() {
   }
 
   if (blinkOpen == true) {
-    if (ledOn && (timeBlinkOpenOn + lastBlinkOpen < millisNow)) {
+    if (ledOn && (millisNow - lastBlinkOpen > timeBlinkOpenOn)) {
       //Serial.println("blink");
       lastBlinkOpen = millisNow;
       digitalWrite(LEDPIN, LOW);
       ledOn = false;
-     } else if (!ledOn && (timeBlinkOpenOff + lastBlinkOpen < millisNow)) {
+     } else if (!ledOn && (millisNow - lastBlinkOpen > timeBlinkOpenOff)) {
       lastBlinkOpen = millisNow;
       digitalWrite(LEDPIN, HIGH);
       ledOn = true;
@@ -1093,12 +1753,12 @@ void loop() {
     }
   }
 
-  if (lastTouchCheck + 10000 < millisNow) {
+  if (millisNow - lastTouchCheck > 10000UL) {
 
     lastTouchCheck = millisNow;
     int touchpin_val = touchRead(TOUCHPIN);
-    Serial.print("touch ");
-    Serial.println(touchpin_val);
+    LOG("touch ");
+    LOGLN(touchpin_val);
     if (touchpin_val < 20) {
       if (!keyInBox) {
         keyInBox = true;
@@ -1110,14 +1770,26 @@ void loop() {
     }
   }
 
-  if (getVerificationPicture && downloadPictureTimer < millisNow) {
-    if (cclient.getLastVerificationPicture(&data, &auth)) {
-      Serial.println("Verification picture saved");
+  if (millis() - lastWebStateUpdate >= 500) {
+    lastWebStateUpdate = millis();
+    publishWebState();
+  }
+
+  if (getVerificationPicture && millisNow - downloadPictureRequestedAt >= DOWNLOAD_PICTURE_DELAY_MS) {
+    if (lockMode == FREE) {
+      // No picture while the box is free (e.g. a lock unlocked but not archived yet)
+      LOGLN("Box is free: verification picture not fetched");
+      hasPicture = false;
+    } else if (cclient.getLastVerificationPicture(&data, &auth)) {
+      LOGLN("Verification picture saved");
       hasPicture = true;
     } else {
-      Serial.println("Failed to get verification picture");
+      LOGLN("Failed to get verification picture");
       hasPicture = false;
     }
     getVerificationPicture = false;
   }
+
+  // Free the JSON document between loop iterations (ArduinoJson v7 frees memory on clear())
+  cclient.releaseMemory();
 }

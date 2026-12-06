@@ -29,15 +29,128 @@ function getCookie(cname) {
 }
 
 function startChaster() {
-  var e, t = document.getElementById("SharedLock").value;
-  e = null;
-  if (document.getElementById("SharedLockP").value == "") {
-    (e = new XMLHttpRequest).open("GET", "chasterLock?&sharedlock=" + t, !0);
-    e.send();
-  } else {
-    (e = new XMLHttpRequest).open("GET", "chasterLock?sharedlock=" + t + "&password=" + document.getElementById("SharedLockP").value, !0);
-    e.send();
+  var e, t = encodeURIComponent(document.getElementById("SharedLock").value);
+  var p = document.getElementById("SharedLockP").value;
+  var url = "chasterLock?sharedlock=" + t;
+  if (p != "") {
+    url += "&password=" + encodeURIComponent(p);
   }
+  e = new XMLHttpRequest();
+  e.open("GET", url, !0);
+  e.onreadystatechange = function() {
+    if (4 == e.readyState) {
+      if (202 == e.status) {
+        pollLockCreation("ChasterResult");
+      } else {
+        showResult("ChasterResult", e.responseText || "Request failed");
+      }
+    }
+  };
+  e.send();
+}
+
+// --- Self-lock from a template ------------------------------------------
+
+var templates = [];
+var selfLockFormLoaded = false;
+
+function showResult(id, text) {
+  var el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+// Loads the templates and the configuration once, when the form is shown
+function loadSelfLockForm() {
+  if (selfLockFormLoaded) return;
+  selfLockFormLoaded = true;
+  fetch("getSharedLocks").then(r => r.json()).then(j => {
+    templates = j.sharedLocks || [];
+    var sel = document.getElementById("TemplateSelect");
+    sel.innerHTML = "";
+    templates.forEach(function(t, i) {
+      var o = document.createElement("option");
+      o.value = i;
+      o.textContent = t.name;
+      sel.appendChild(o);
+    });
+    if (templates.length == 0) {
+      showResult("SelfLockResult", "No shared lock tagged \"Control\" (the list is refreshed every 10 minutes)");
+    }
+    templateChanged();
+  }).catch(() => { selfLockFormLoaded = false; });
+  fetch("config").then(r => r.json()).then(c => {
+    document.getElementById("Keyholder").value = c.keyholder || "";
+    document.getElementById("Permissions").value = c.permissions || "trusted_keyholder";
+  }).catch(() => {});
+}
+
+// Pre-fills the duration with the minimum duration of the template
+function templateChanged() {
+  var t = templates[document.getElementById("TemplateSelect").value];
+  if (!t || !t.minDuration) return;
+  var s = Math.min(t.minDuration, 30 * 86400);
+  document.getElementById("DurationDays").value = Math.floor(s / 86400);
+  document.getElementById("DurationHours").value = Math.floor(s % 86400 / 3600);
+  document.getElementById("DurationMinutes").value = Math.floor(s % 3600 / 60);
+}
+
+function startSelfLock() {
+  var t = templates[document.getElementById("TemplateSelect").value];
+  if (!t) {
+    showResult("SelfLockResult", "Choose a template first");
+    return;
+  }
+  var duration = (Number(document.getElementById("DurationDays").value) || 0) * 86400
+      + (Number(document.getElementById("DurationHours").value) || 0) * 3600
+      + (Number(document.getElementById("DurationMinutes").value) || 0) * 60;
+  if (duration < 60 || duration > 30 * 86400) {
+    showResult("SelfLockResult", "The duration must be between 1 minute and 30 days");
+    return;
+  }
+  var end = new Date(Date.now() + duration * 1000);
+  if (!confirm("Start \"" + t.name + "\" and lock until " + end.toLocaleString() + "?")) return;
+  var body = {
+    sharedLock: t._id,
+    duration: duration,
+    offerToKeyholder: document.getElementById("OfferToKeyholder").checked,
+    permissions: document.getElementById("Permissions").value
+  };
+  var keyholder = document.getElementById("Keyholder").value.trim();
+  if (keyholder != "") body.keyholder = keyholder;
+  fetch("chasterSelfLock", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  }).then(r => r.text().then(text => {
+    if (r.status == 202) {
+      pollLockCreation("SelfLockResult");
+    } else {
+      showResult("SelfLockResult", text || "Request failed");
+    }
+  })).catch(() => showResult("SelfLockResult", "Request failed"));
+}
+
+// Follows the lock creation done by the box in /getChasterInfo
+function pollLockCreation(id) {
+  var tries = 0;
+  showResult(id, "Creating the lock...");
+  var timer = setInterval(function() {
+    if (++tries > 60) {
+      clearInterval(timer);
+      showResult(id, "No result after 2 minutes: check Chaster");
+      return;
+    }
+    fetch("getChasterInfo").then(r => r.json()).then(info => {
+      var lc = info.lockCreation || {};
+      var ko = info.keyholderOffer || {};
+      if (lc.status == "pending" || ko.status == "pending") return;
+      clearInterval(timer);
+      var text = lc.status == "ok" ? "Lock created" : "Lock creation failed: " + (lc.message || "unknown error");
+      if (ko.status == "ok") text += ", offered to the keyholder";
+      if (ko.status == "error") text += ". Keyholder offer: " + (ko.message || "failed");
+      showResult(id, text);
+    }).catch(() => {});
+  }, 2000);
 }
 
 function countDown() {
@@ -138,7 +251,10 @@ function getState() {
           document.getElementById("HelptextLid").innerHTML = "Box Lid is open and slave is asked to close it.";
         }
       }
-      if (values.keyinbox == 0) {
+      var keyInBoxEl = document.getElementById("keyinbox");  // not on every page
+      if (!keyInBoxEl) {
+        // nothing to show
+      } else if (values.keyinbox == 0) {
         document.getElementById("keyinbox").innerHTML = "Not In The Box";
         if (values.lockstate < 2) {
           document.getElementById("keyinbox").className = "status";
@@ -156,6 +272,7 @@ function getState() {
         document.getElementById("status").className = "status locked";
         document.getElementById("status").innerHTML = values.lockstatetext;
         document.getElementById("chasterCtrl").style.display = "block";
+        loadSelfLockForm();
         if (values.lockstate > 2) {
           let t = Number(ajaxRequest.responseText.split(";")[3]);
           values.hours = Math.floor(t / 36e5);
@@ -175,7 +292,7 @@ function getState() {
         document.getElementById("status").innerHTML = "Lock Status: not connected";
         document.getElementById("status").className = "status";
       }
-      document.getElementById("keyinbox").innerHTML = "";
+      if (document.getElementById("keyinbox")) document.getElementById("keyinbox").innerHTML = "";
       document.getElementById("lidstate").innerHTML = "";
       document.getElementById("HelptextLid").innerHTML = "";
       document.getElementById("Helptext").innerHTML = "";
@@ -190,7 +307,7 @@ function getState() {
     if (0 == status) {
       document.getElementById("status").innerHTML = "Not connected";
     }
-    document.getElementById("keyinbox").innerHTML = "";
+    if (document.getElementById("keyinbox")) document.getElementById("keyinbox").innerHTML = "";
     document.getElementById("lidstate").innerHTML = "";
     document.getElementById("HelptextLid").innerHTML = "";
     document.getElementById("Helptext").innerHTML = "";
