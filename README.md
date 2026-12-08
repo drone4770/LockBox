@@ -48,7 +48,8 @@ Fot this project I used:
   "startedAt": 1765000000000,
   "remainingMs": 273600000,
   "timerHidden": false,
-  "frozen": false
+  "frozen": false,
+  "keyholder": "username"
 }
 ```
 
@@ -58,9 +59,12 @@ Fot this project I used:
   or unknown. When the lock is frozen, it is the remaining time at the moment
   it was frozen
 * `timerHidden`, `frozen`: to display "Time hidden" or "Frozen" instead of a countdown
+* `keyholder`: username of the keyholder of the current lock, `null` for a
+  self-lock or when there is no lock
 * `lockCreation`: result of the last lock creation requested with
   `/chasterLock` or `/chasterSelfLock`
-* `keyholderOffer`: result of the last keyholder offer (`/chasterSelfLock`)
+* `keyholderOffer`: result of the last keyholder offer (`/chasterSelfLock`
+  or `/offerKeyholder`)
 * `lastUpdate`: diagnostics of the last poll of the Chaster.app locks:
   `httpCode` (200 when it worked) and `at`, its date in epoch milliseconds
 
@@ -114,6 +118,23 @@ Chaster.app), and bondage templates are refused.
 
 The lock is created with `POST /locks` of the Chaster API: it is not linked
 to the shared lock in Chaster.app.
+
+### Offer the current lock to a keyholder
+
+`POST /offerKeyholder` sends a keyholding offer for the current lock, for
+example for a self-lock started without an offer:
+
+```json
+{ "keyholder": "username" }
+```
+
+The body is optional: without `keyholder`, the one set with `/config` is
+used. The box answers `202` and sends the offer in the background: follow
+`keyholderOffer` in `/getChasterInfo`. It answers `400` when no keyholder is
+given or configured, and `409` when the box is free or a lock creation or an
+offer is in progress. The offer fails when the lock already has a keyholder,
+or when it was created without allowing session offers (locks started by the
+box always allow them). The keyholder still has to accept it in Chaster.app.
 
 ### Templates
 

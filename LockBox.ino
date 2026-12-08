@@ -134,6 +134,11 @@ String requestedSelfLockPermissions = "";
 unsigned long lastSharedLocksFetch = 0;
 unsigned long sharedLocksInterval = 0;                   // 0: as soon as possible
 
+// Keyholding offer for the current lock (POST /offerKeyholder).
+// The handler writes the username, then sets offerRequested.
+std::atomic<bool> offerRequested(false);
+String requestedOfferKeyholder = "";
+
 // Configuration stored in preferences, changed by POST /config.
 // The handler writes the pending values, then sets configUpdateRequested.
 #define DEFAULT_PERMISSIONS "trusted_keyholder"
@@ -988,6 +993,11 @@ String chasterInfoJson() {
   }
   doc["timerHidden"] = timerHidden;
   doc["frozen"] = frozen;
+  if (active && data.keyholder != "") {
+    doc["keyholder"] = data.keyholder;
+  } else {
+    doc["keyholder"] = nullptr;  // self-lock, or no lock
+  }
   addOpStatus(doc["lockCreation"].to<JsonObject>(), lockCreationStatus, lockCreationMessage);
   addOpStatus(doc["keyholderOffer"].to<JsonObject>(), keyholderOfferStatus, keyholderOfferMessage);
   // Diagnostics: result and date of the last GET /locks
@@ -1339,6 +1349,46 @@ void setup() {
       request->send(202, "text/plain", "Lock creation started");
     }, nullptr, collectJsonBody);
 
+  // Offers the current lock to a keyholder. JSON body (optional):
+  // {"keyholder": username}, the configured keyholder otherwise
+  server.on("/offerKeyholder", HTTP_POST, [](AsyncWebServerRequest *request) {
+      LOGLN("Web server got request for /offerKeyholder");
+      if (lockMode == FREE) {
+        request->send(409, "text/plain", "No active lock");
+        return;
+      }
+      if (lockCreationStatus == OP_PENDING || keyholderOfferStatus == OP_PENDING || offerRequested) {
+        request->send(409, "text/plain", "A lock creation or an offer is already in progress");
+        return;
+      }
+      String keyholder = "";
+      if (request->_tempObject != NULL) {  // the body is optional
+        JsonDocument doc;
+        if (!parseJsonBody(request, doc)) {
+          return;
+        }
+        if (!doc["keyholder"].isNull()) {
+          keyholder = doc["keyholder"] | "";
+          if (!isValidUsername(keyholder)) {
+            request->send(400, "text/plain", "Invalid keyholder");
+            return;
+          }
+        }
+      }
+      if (keyholder == "") {
+        keyholder = webStateCopy(webCfgKeyholder);
+        if (keyholder == "") {
+          request->send(400, "text/plain", "No keyholder given or configured");
+          return;
+        }
+      }
+      requestedOfferKeyholder = keyholder;
+      keyholderOfferStatus = OP_PENDING;
+      offerRequested = true;  // loop() reads the username only after this flag is set
+      // The offer is sent by loop(): the result is in /getChasterInfo (keyholderOffer)
+      request->send(202, "text/plain", "Keyholder offer started");
+    }, nullptr, collectJsonBody);
+
   server.on("/getSharedLocks", HTTP_GET, [](AsyncWebServerRequest *request) {
       String json = webStateCopy(webSharedLocks);
       if (json == "") {
@@ -1580,6 +1630,28 @@ void loop() {
     } else {
       lockCreationMessage = "The box is not free";
       lockCreationStatus = OP_ERROR;
+    }
+  }
+
+  if (offerRequested) {
+    String keyholder = requestedOfferKeyholder;
+    offerRequested = false;
+    if (!data.isLockActive || lockMode == FREE) {
+      keyholderOfferMessage = "No active lock";
+      keyholderOfferStatus = OP_ERROR;
+    } else if (data.keyholder != "") {
+      keyholderOfferMessage = "The lock already has a keyholder";
+      keyholderOfferStatus = OP_ERROR;
+    } else {
+      String offerError;
+      if (cclient.offerToKeyholder(&auth, data.lockId, keyholder, offerError)) {
+        keyholderOfferMessage = "";
+        keyholderOfferStatus = OP_OK;
+      } else {
+        keyholderOfferMessage = offerError;
+        keyholderOfferStatus = OP_ERROR;
+        setMessage("Keyholder offer failed", true);
+      }
     }
   }
 
