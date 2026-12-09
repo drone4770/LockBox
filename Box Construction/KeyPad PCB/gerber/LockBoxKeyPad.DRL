@@ -1,0 +1,13 @@
+M48
+; LockBox key pad, plated wire holes
+FMAT,2
+METRIC,TZ
+T1C1.000
+%
+G90
+G05
+T1
+X4.000Y2.000
+X4.000Y47.000
+T0
+M30

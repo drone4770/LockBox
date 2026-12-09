@@ -1,0 +1,11 @@
+%TF.GenerationSoftware,LockBox,generate_keypad_pcb.py,1*%
+%TF.FileFunction,Copper,L2,Bot*%
+%TF.FilePolarity,Positive*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD10C,2.000*%
+D10*
+X4000000Y2000000D03*
+X4000000Y47000000D03*
+M02*
