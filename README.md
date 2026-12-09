@@ -197,10 +197,14 @@ work, but the ones marked as **required** are hard constraints.
 | Board | LilyGo T5-4.7-S3 (ESP32-S3) | |
 | [Arduino ESP32 core](https://github.com/espressif/arduino-esp32) (`esp32:esp32`) | **2.0.17** (required: 2.0.x) | Core 3.x is not supported: the task watchdog API (`esp_task_wdt_init`) changed |
 | PSRAM | **OPI PSRAM** (required) | The build stops with an error if PSRAM is not enabled |
-| Flash size / partition | 16 MB, e.g. `app3M_fat9M_16MB` | The firmware is ~1.4 MB, the web files are stored in SPIFFS |
+| Flash size / partition | **8 MB, `8M with spiffs`** (`default_8MB`) | The firmware is ~1.4 MB, the web files are stored in the SPIFFS partition (offset `0x670000`, size `0x180000`) |
 
 Example FQBN for `arduino-cli`:
-`esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB`
+`esp32:esp32:esp32s3:PSRAM=opi,FlashSize=8M,PartitionScheme=default_8MB,CDCOnBoot=cdc`
+
+In the Arduino IDE: board "ESP32S3 Dev Module", Flash Size "8MB",
+Partition Scheme "8M with spiffs", PSRAM "OPI PSRAM", USB CDC On Boot
+"Enabled".
 
 ### Libraries
 
@@ -226,10 +230,53 @@ come with the ESP32 core.
    `http://<HOSTNAME>.local/callback` and `http://<IP of the box>/callback`
    (the callback is built from the address used to open `/auth`)
  * Compile and upload the code using Arduino IDE, or with arduino-cli:
-   `arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB" .`
+   `arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=8M,PartitionScheme=default_8MB,CDCOnBoot=cdc" .`
  * Keep `DEBUG` set to `0` in `debug.h` for production builds
- * Upload the web file to the ESP32 using the method described here (Arduino IDE 1.8 needed): https://randomnerdtutorials.com/install-esp32-filesystem-uploader-arduino-ide/
+ * Build and upload the SPIFFS image with the web files, see below
  * Have fun
+
+### Web files (SPIFFS)
+
+The web pages (`data/`) live in the SPIFFS partition. No Arduino IDE plugin
+is needed: the image is built with `mkspiffs` and written with `esptool`,
+both installed with the ESP32 core. Upload it again after every change in
+`data/`. Uploading the firmware does not erase it.
+
+The tools are in the Arduino15 folder of the ESP32 core:
+
+| OS | Folder |
+|---|---|
+| macOS | `~/Library/Arduino15/packages/esp32/tools` |
+| Linux | `~/.arduino15/packages/esp32/tools` |
+| Windows | `%LOCALAPPDATA%\Arduino15\packages\esp32\tools` |
+
+The version folders below are the ones installed with core 2.0.17: check
+yours with `ls <tools folder>/mkspiffs <tools folder>/esptool_py`.
+
+1. Build the image from the project folder. The size `0x180000` must match
+   the SPIFFS partition of `default_8MB`:
+
+   ```bash
+   TOOLS=~/Library/Arduino15/packages/esp32/tools
+   $TOOLS/mkspiffs/0.2.3/mkspiffs -c data -b 4096 -p 256 -s 0x180000 LockBox_data_S3.img
+   ```
+
+2. Find the serial port of the box (macOS: `ls /dev/tty.usbmodem*`, Linux:
+   `/dev/ttyACM0`, Windows: `COM3`...), close the Serial Monitor, then
+   write the image at the offset of the SPIFFS partition, `0x670000`:
+
+   ```bash
+   $TOOLS/esptool_py/4.5.1/esptool --chip esp32s3 --port /dev/tty.usbmodem101 --baud 115200 write_flash -z 0x670000 LockBox_data_S3.img
+   ```
+
+   On Windows and Linux, `esptool` may be `esptool.exe` or `esptool.py`
+   in the same folder. `--baud 921600` is faster if the connection is
+   stable. If `esptool` cannot connect, hold BOOT, press RST, release BOOT
+   and try again, then press RST to restart the box.
+
+With another partition scheme, take the offset and size of the `spiffs`
+line of its CSV file
+(`<Arduino15>/packages/esp32/hardware/esp32/2.0.17/tools/partitions/`).
 
 ## Schema
 Here you can find an example of a schema for this.

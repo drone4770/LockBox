@@ -3,3 +3,6 @@ secrets.h
 .tern-port
 .DS_Store
 compile.log
+
+# SPIFFS image built by mkspiffs
+*.img
