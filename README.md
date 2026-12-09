@@ -47,6 +47,7 @@ Fot this project I used:
   "remainingMs": 273600000,
   "timerHidden": false,
   "frozen": false,
+  "unlocked": false,
   "keyholder": "username"
 }
 ```
@@ -57,6 +58,9 @@ Fot this project I used:
   or unknown. When the lock is frozen, it is the remaining time at the moment
   it was frozen
 * `timerHidden`, `frozen`: to display "Time hidden" or "Frozen" instead of a countdown
+* `unlocked`: the lock was unlocked on Chaster.app but is not archived yet.
+  The box is then free, `remainingMs` is `null` and `timerHidden`/`frozen`
+  are `false`
 * `keyholder`: username of the keyholder of the current lock, `null` for a
   self-lock or when there is no lock
 * `lockId`: id of the current Chaster.app lock, `null` when there is no lock

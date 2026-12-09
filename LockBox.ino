@@ -342,6 +342,9 @@ String modeString() {
 
 String remainString(DateTime now) {
   String remain = "";
+  if (data.isLockActive && !data.locked) {
+    return remain;  // unlocked but not archived yet: no remaining time
+  }
   if (data.isLockActive && data.canBeUnlocked && data.extensionsAllowUnlocking) {
     remain = FPSTR(MSG_READY_TO_UNLOCK);
   } else if (data.isLockActive && data.frozen && data.frozenAt < data.endDateTime && data.displayRemainingTime) {
@@ -518,7 +521,8 @@ String taskList (DateTime now) {
   String list;
   list.reserve(256);
   LOGF("Year open %d", data.nextOpening.year());
-  if (data.isLockActive) {
+  // Nothing to do once the lock is unlocked on Chaster (even if not archived yet)
+  if (data.isLockActive && data.locked) {
     // Selected task not completed/abandoned yet: always on top
     if (data.currentTask != "") {
       list += FPSTR(MSG_CURRENT_TASK);
@@ -952,8 +956,9 @@ void addOpStatus(JsonObject obj, uint8_t status, const String &msg) {
 
 String chasterInfoJson() {
   bool active = data.isLockActive;
-  bool timerHidden = active && !data.displayRemainingTime;
-  bool frozen = active && data.frozen;
+  bool unlocked = active && !data.locked;  // unlocked on Chaster, not archived yet
+  bool timerHidden = active && !unlocked && !data.displayRemainingTime;
+  bool frozen = active && !unlocked && data.frozen;
 
   JsonDocument doc;
   doc["active"] = active;
@@ -963,7 +968,7 @@ String chasterInfoJson() {
     doc["startedAt"] = nullptr;
   }
   doc["remainingMs"] = nullptr;
-  if (active && !timerHidden && data.hasEndDate) {
+  if (active && !unlocked && !timerHidden && data.hasEndDate) {
     DateTime ref = frozen ? data.frozenAt : getTime();
     if (ref.year() >= 2022) {  // otherwise the clock is not set yet
       int64_t diff = (int64_t)data.endDateTime.unixtime() - (int64_t)ref.unixtime();
@@ -973,6 +978,7 @@ String chasterInfoJson() {
   }
   doc["timerHidden"] = timerHidden;
   doc["frozen"] = frozen;
+  doc["unlocked"] = unlocked;
   if (active && data.keyholder != "") {
     doc["keyholder"] = data.keyholder;
   } else {

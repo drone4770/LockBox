@@ -343,7 +343,9 @@ int ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
               if (!ud["currentVerificationCode"].isNull()) {
                 const char *str = ud["currentVerificationCode"];
                 data->verificationCode = String(str);
-                if (data->verificationCode != "") {
+                // Ignored once the lock is unlocked: the extension keeps the
+                // last code, but no verification is expected any more
+                if (data->verificationCode != "" && data->locked) {
                   data->toVerify = true;
                 }
               }
