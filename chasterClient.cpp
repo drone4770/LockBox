@@ -38,6 +38,81 @@ ChasterClient::ChasterClient() : _client(), _http(), _doc() {
   this->_http.setConnectTimeout(5000);
 }
 
+// --- Followed lock (zubrick/ctrl#46) ------------------------------------------
+
+// True when id is one of the comma separated ids of list (ids are alphanumeric)
+static bool idInList(const String &list, const char *id) {
+  if (id == nullptr || *id == 0 || list.length() == 0) return false;
+  String needle = String(",") + id + ",";
+  return (String(",") + list + ",").indexOf(needle) >= 0;
+}
+
+// Same ids, in any order
+static bool sameIdSet(const String &a, const String &b) {
+  int countA = a.length() ? 1 : 0, countB = b.length() ? 1 : 0;
+  for (size_t i = 0; i < a.length(); i++) if (a[i] == ',') countA++;
+  for (size_t i = 0; i < b.length(); i++) if (b[i] == ',') countB++;
+  if (countA != countB) return false;
+  int start = 0;
+  while (start < (int)a.length()) {
+    int end = a.indexOf(',', start);
+    if (end < 0) end = a.length();
+    if (!idInList(b, a.substring(start, end).c_str())) return false;
+    start = end + 1;
+  }
+  return true;
+}
+
+// Chooses the lock followed by the box in a complete /locks answer and updates
+// the known ids. Returns a null object when the box follows no lock.
+//  - the followed lock stays followed while it is in the list (even unlocked);
+//  - when it is gone, the box follows nothing until a lock it has never seen
+//    appears (the most recent one when there are several);
+//  - first start with nothing in memory: follow the first lock, as before.
+static JsonObject selectFollowedLock(ChasterData *data, JsonArray array) {
+  String ids;
+  for (JsonObject lock : array) {
+    const char *id = lock["_id"] | "";
+    if (*id == 0) continue;
+    if (ids.length() > 0) ids += ',';
+    ids += id;
+  }
+
+  String followed = data->followedLockId;
+  if (!data->followInitialized) {
+    followed = array.size() > 0 ? String((const char *)(array[0]["_id"] | "")) : String("");
+  } else {
+    if (followed != "" && !idInList(ids, followed.c_str())) {
+      LOGLN("Followed lock gone: the box follows no lock");
+      followed = "";
+    }
+    if (followed == "") {
+      const char *bestStart = nullptr;
+      for (JsonObject lock : array) {
+        const char *id = lock["_id"] | "";
+        if (*id == 0 || idInList(data->knownLockIds, id)) continue;
+        const char *start = lock["startDate"] | "";
+        if (bestStart == nullptr || strcmp(start, bestStart) > 0) {  // ISO dates
+          bestStart = start;
+          followed = id;
+        }
+      }
+    }
+  }
+
+  if (!data->followInitialized || followed != data->followedLockId || !sameIdSet(ids, data->knownLockIds)) {
+    data->followInitialized = true;
+    data->followedLockId = followed;
+    data->knownLockIds = ids;
+    data->followChanged = true;
+  }
+  if (followed == "") return JsonObject();
+  for (JsonObject lock : array) {
+    if (followed == (const char *)(lock["_id"] | "")) return lock;
+  }
+  return JsonObject();
+}
+
 int ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
   level = 0;
   isDataCall = true;
@@ -104,17 +179,16 @@ int ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
     return 500;
   }
   if (_doc.overflowed()) {
+    // Truncated answer: it must neither change the followed lock nor make the
+    // box conclude that there is no lock
     LOGLN("Overflowed");
-    if (_doc.as<JsonArray>().size() == 0) {
-      return 500;  // truncated answer: do not conclude that there is no lock
-    }
+    return 500;
   }
 
   JsonArray array = _doc.as<JsonArray>();
-  //Serial.println("Array size: " + String(array.size()));
-  if (array.size() > 0) {
+  JsonObject obj = selectFollowedLock(data, array);
+  if (!obj.isNull()) {
     data->isLockActive = true;
-    JsonObject obj = array[0].as<JsonObject>();
     if (obj["status"].is<const char *>()) {
       const char *str = obj["status"];
       data->lockedString = String(str);
@@ -842,9 +916,25 @@ String ChasterClient::newlock(ChasterData *data, ChasterAuth *auth, String share
       if (DEBUG && httpCode != 201) {
         errorBody = _http.getString();  // must be read before end()
       }
+      String createdLockId;
+      if (httpCode == 201) {
+        JsonDocument lockFilter;
+        lockFilter["lockId"] = true;
+        _doc.clear();
+        if (!deserializeJson(_doc, _http.getStream(), DeserializationOption::Filter(lockFilter))
+            && _doc["lockId"].is<const char *>()) {
+          createdLockId = _doc["lockId"].as<const char *>();
+        }
+        _doc.clear();
+      }
       _http.end();
 
       if (httpCode == 201) {
+        // A lock created by the box is followed at once. Without its id, follow
+        // no lock: the next update follows it as a new lock.
+        data->followInitialized = true;
+        data->followedLockId = createdLockId;
+        data->followChanged = true;
         return lockCode;
       } else {
         LOGLN("Failed to lock with received combination");

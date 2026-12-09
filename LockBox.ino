@@ -666,6 +666,16 @@ void changeMode(lockModeType mode, boolean updateDisplay = true) {
 
 
 
+// Followed lock and known lock ids (zubrick/ctrl#46): kept across a restart so
+// that a lock which already existed is never followed after the followed one ends
+void saveFollowStateIfChanged() {
+  if (!data.followChanged) return;
+  data.followChanged = false;
+  preferences.putBool("followInit", data.followInitialized);
+  preferences.putString("followedLock", data.followedLockId);
+  preferences.putString("knownLocks", data.knownLockIds);
+}
+
 // Chaster may return a new refresh token each time the session is refreshed:
 // store it, otherwise the box restarts with an outdated token after a reboot.
 void saveRefreshTokenIfChanged() {
@@ -1068,6 +1078,9 @@ void setup() {
   savedRefreshToken = auth.refreshToken;
   lockCode = preferences.getString("lockCode", "");
   cfgKeyholder = preferences.getString("cfgKeyholder", "");
+  data.followInitialized = preferences.getBool("followInit", false);
+  data.followedLockId = preferences.getString("followedLock", "");
+  data.knownLockIds = preferences.getString("knownLocks", "");
   cfgPermissions = preferences.getString("cfgPermissions", DEFAULT_PERMISSIONS);
   if (!isValidUsername(cfgKeyholder)) cfgKeyholder = "";
   if (!isValidPermissionsPreset(cfgPermissions)) cfgPermissions = DEFAULT_PERMISSIONS;
@@ -1534,6 +1547,7 @@ void loop() {
     if (lockMode == FREE) {
       setMessage("Creating new Chaster.app Lock", true);
       lockCode = cclient.newlock(&data, &auth, newSharedLock, newSharedLockPwd);
+      saveFollowStateIfChanged();  // newlock() follows the created lock
       if (lockCode != "") {
         preferences.putString("lockCode", lockCode);
         LOGLN("New lock created");
@@ -1569,7 +1583,14 @@ void loop() {
         lockCode = code;
         preferences.putString("lockCode", lockCode);
         updateInterval = 0;  // refresh the lock state right away
+        // A lock created by the box is followed at once. Its id is unknown when
+        // Chaster did not answer: follow no lock, so that the next update follows
+        // it as a new lock.
+        data.followInitialized = true;
+        data.followedLockId = lockId;
+        data.followChanged = true;
       }
+      saveFollowStateIfChanged();
       if (code != "" && error == "") {
         LOGLN("New self-lock created");
         changeMode(LOCKED, false);
@@ -1645,6 +1666,7 @@ void loop() {
     } else {
       LOGLN("update");
       int ret = cclient.update(&data, &auth);
+      saveFollowStateIfChanged();  // only changed by a complete answer (HTTP 200)
       lastUpdate = millisNow;
       lastUpdateHttpCode = ret;
       DateTime updatedAt = getTime();

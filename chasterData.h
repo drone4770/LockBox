@@ -76,4 +76,10 @@ typedef struct ChasterData {
   String lastWheelLockId;       // lock id at the time of the last history fetch
   uint32_t lastWheelFetch = 0;  // millis() of the last history fetch
   String lastWheelResult;       // text of the last wheel of fortune segment
+  // Lock followed by the box (zubrick/ctrl#46): a lock is followed only when it
+  // appears while the box follows none, never one that already existed.
+  bool followInitialized = false;  // false: nothing in memory yet (first start)
+  String followedLockId;           // "" when the box follows no lock
+  String knownLockIds;             // ids of the last /locks answer, comma separated
+  bool followChanged = false;      // followedLockId/knownLockIds must be saved
 } ChasterData;

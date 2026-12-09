@@ -24,7 +24,7 @@ Fot this project I used:
  * Can work completely battery powered (unlock included)
  * Integration with chaster.app :
    * The box can be linked to a Chaster.app account
-   * The state box reflects the state of the first unarchived lock of the account
+   * The box follows one unarchived lock of the account (see "Followed lock")
    * By default, the screen displays the state, the remaining time (or
      question marks if timer is hidden) and the lock name
    * If the Chaster.app lock is in state unlocked or temporary unlocked, the button can open the box
@@ -35,6 +35,26 @@ Fot this project I used:
    * Trigger a verification picture after re-lock if the extension is
      available.
    * When a verification code is generated on Chaster.app for a new verification picture, the code is displayed in big on the screen so the wearer can take the picture with the box and doesn't need to write codes anymore
+
+## Followed lock
+
+A Chaster.app account may have several unarchived locks (for example a lock
+unlocked but not archived yet). The box follows one of them:
+
+* A lock created by the box (`/chasterLock`, `/chasterSelfLock`) is followed
+  at once.
+* When the box follows no lock and a lock it has never seen appears, it
+  follows it (the most recent one when there are several).
+* The followed lock stays followed while it is in the list, also once
+  unlocked ("Free").
+* When the followed lock is archived or deleted, the box follows no lock and
+  is free. It does not follow another lock that already existed: only a lock
+  that appears afterwards.
+* The followed lock and the ids of the known locks are kept in the
+  preferences across a restart. They only change with a complete answer
+  (HTTP 200) of Chaster.app.
+* First start without anything in memory: the first lock of the list is
+  followed, and all the locks of the list become known.
 
 ## HTTP API
 
