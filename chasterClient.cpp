@@ -20,7 +20,6 @@
 #define HTTP_TIMEOUT_MS 10000
 #define CREATE_LOCK_TIMEOUT_MS 30000  // 5 + 10 + 30 = 45 s, below the 60 s watchdog
 #define TLS_HANDSHAKE_TIMEOUT_S 10
-#define MAX_PICTURE_SIZE (3 * 1024 * 1024)  // verification pictures are kept in PSRAM
 #define SELF_LOCK_TIMEZONE "Europe/Zurich"  // browserTimezone of the self-locks (schedules)
 
 
@@ -386,132 +385,6 @@ int ChasterClient::update(ChasterData *data, ChasterAuth *auth) {
   LOGLN("HTTP Code: " + String(httpCode));
 
   return httpCode;
-}
-
-boolean ChasterClient::getLastVerificationPicture(ChasterData *data, ChasterAuth *auth) {
-  LOGLN("getLastVerificationPicture()");
-
-  if (!data->isLockActive) {
-    LOGLN("No Lock -> No Picture to get");
-    return false;
-  }
-
-  // Only the last picture is used: keep the fields needed from each entry
-  JsonDocument filter;
-  JsonObject f = filter.add<JsonObject>();
-  for (const char *key : { "verificationCode", "submittedAt", "imageKey" }) {
-    f[key] = true;
-  }
-  int httpCode = getJsonFiltered(auth, "https://api.chaster.app/locks/" + data->lockId + "/verification-pictures",
-                                 filter);
-  if (httpCode != 200 || !_doc.is<JsonArray>() || _doc.as<JsonArray>().size() == 0) {
-    LOGF("No verification picture (%d)\n", httpCode);
-    _doc.clear();
-    return false;
-  }
-  JsonObject obj = _doc[0].as<JsonObject>();
-  if (!obj["verificationCode"].is<const char *>() || !obj["imageKey"].is<const char *>()) {
-    LOGLN("No Verification picture");
-    _doc.clear();
-    return false;
-  }
-  data->lastVerificationCode = obj["verificationCode"].as<const char *>();
-  data->lastVerificationDate = obj["submittedAt"] | "";
-  String imageKey = obj["imageKey"].as<const char *>();
-  _doc.clear();
-
-  // Same picture as the one already stored: nothing to download
-  if (data->lastVerificationPicture && imageKey == data->lastVerificationImageKey) {
-    LOGLN("Verification picture unchanged");
-    return true;
-  }
-
-  // The file endpoint gives a temporary URL of the picture on Chaster's CDN
-  JsonDocument fileFilter;
-  fileFilter["url"] = true;
-  httpCode = getJsonFiltered(auth, "https://api.chaster.app/files/" + imageKey, fileFilter);
-  if (httpCode != 200 || !_doc["url"].is<const char *>()) {
-    LOGF("No picture url (%d)\n", httpCode);
-    _doc.clear();
-    return false;
-  }
-  String url = _doc["url"].as<const char *>();
-  _doc.clear();
-
-  std::shared_ptr<StoredImage> picture = downloadImage(auth, url);
-  if (!picture) {
-    return false;  // keep the previous picture, if any
-  }
-  data->lastVerificationPicture = picture;
-  data->lastVerificationImageKey = imageKey;
-  LOGF("Verification picture stored: %u bytes\n", (unsigned)picture->size);
-  return true;
-}
-
-std::shared_ptr<StoredImage> ChasterClient::downloadImage(ChasterAuth *auth, const String &url) {
-  // Only Chaster servers: the access token is sent with the request
-  if (!url.startsWith("https://") || url.indexOf(".chaster.app/") < 0) {
-    LOGLN("Picture url refused: not a Chaster server");
-    return nullptr;
-  }
-  _http.useHTTP10(true);  // no chunked transfer: the size is known
-  _http.setTimeout(HTTP_TIMEOUT_MS);
-  esp_task_wdt_reset();
-  if (!_http.begin(_client, url)) {
-    LOGLN(FPSTR(MSG_HTTP_BEGIN_FAILED_FILE_FETCH));
-    return nullptr;
-  }
-  const char *headerKeys[] = { "Content-Type" };
-  _http.collectHeaders(headerKeys, 1);
-  _http.addHeader("Authorization", "Bearer " + auth->accessToken);
-  int httpCode = _http.GET();
-  if (httpCode != 200) {
-    LOGF("Picture download failed: %d\n", httpCode);
-    _http.end();
-    return nullptr;
-  }
-  int len = _http.getSize();
-  if (len <= 0 || len > MAX_PICTURE_SIZE) {
-    LOGF("Picture size refused: %d\n", len);
-    _http.end();
-    return nullptr;
-  }
-
-  std::shared_ptr<StoredImage> picture = std::make_shared<StoredImage>();
-  picture->bytes = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (picture->bytes == nullptr) {
-    LOGLN("Not enough PSRAM for the picture");
-    _http.end();
-    return nullptr;
-  }
-  picture->contentType = _http.header("Content-Type");
-  if (!picture->contentType.startsWith("image/")) {
-    picture->contentType = "image/jpeg";
-  }
-
-  WiFiClient *stream = _http.getStreamPtr();
-  size_t received = 0;
-  unsigned long lastData = millis();
-  while (received < (size_t)len) {
-    esp_task_wdt_reset();  // a big picture can take longer than the watchdog delay
-    size_t available = stream->available();
-    if (available > 0) {
-      size_t wanted = min(available, (size_t)len - received);
-      received += stream->readBytes(picture->bytes + received, wanted);
-      lastData = millis();
-    } else if (!stream->connected() || millis() - lastData >= HTTP_TIMEOUT_MS) {
-      break;
-    } else {
-      delay(5);
-    }
-  }
-  _http.end();
-  if (received != (size_t)len) {
-    LOGF("Picture download incomplete: %u / %d bytes\n", (unsigned)received, len);
-    return nullptr;
-  }
-  picture->size = received;
-  return picture;
 }
 
 // Fetch the last wheel of fortune result from the lock history.
@@ -1337,11 +1210,17 @@ void ChasterClient::chasterAuth(AsyncWebServerRequest *request) {
   this->setCallbackHost(request->host());
   LOGLN("OAuth callback host: " + this->callbackHost);
   this->stateKey = this->randomString(20, false);
+  // Granular scopes (Chaster, 2026-11-04: "locks", "shared_locks"... are legacy
+  // and refused to new apps). A write scope does not include the read scope.
+  //  - locks:read         GET /locks, POST /locks/{id}/history, penalty-session
+  //  - locks:write        POST /locks, /unlock, extension actions, /combinations/code,
+  //                       temporary-opening combination, create-lock, session-offer
+  //  - shared_locks:read  GET /shared-locks, GET /shared-locks/{id}
   request->redirect(String("https://sso.chaster.app/auth/realms/app/protocol/openid-connect/auth?response_type=code&client_id="
                            + String(clientId)
                            + "&redirect_uri="
                            + this->redirectUri
-                           + "&scope=profile%20locks%20shared_locks%20messaging&state="
+                           + "&scope=profile%20locks%3Aread%20locks%3Awrite%20shared_locks%3Aread&state="
                            + this->stateKey));
 }
 

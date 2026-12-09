@@ -1,20 +1,6 @@
 #pragma once
 
 #include "RTClib.h"
-#include <memory>
-#include <esp_heap_caps.h>
-
-// Picture downloaded by the box and kept in PSRAM. Shared with the web server
-// through std::shared_ptr: a picture being sent stays alive until the answer
-// is complete, even if a newer picture replaced it in the meantime.
-struct StoredImage {
-  uint8_t *bytes = nullptr;
-  size_t size = 0;
-  String contentType;
-  ~StoredImage() {
-    if (bytes != nullptr) heap_caps_free(bytes);
-  }
-};
 
 #define MAX_HABITS 8
 
@@ -66,10 +52,6 @@ typedef struct ChasterData {
   DateTime nextOpening = DateTime(1, 0, 0, 0, 0, 0);
   uint32_t openingTime;
   uint8_t gmtplus = 0;
-  String lastVerificationCode;
-  String lastVerificationDate;
-  String lastVerificationImageKey;                     // Chaster file key of the stored picture
-  std::shared_ptr<StoredImage> lastVerificationPicture;  // nullptr when there is none
   // Tasks extension
   String currentTask;           // task selected and not completed/abandoned yet, "" if none
   // Habits (penalty extension)

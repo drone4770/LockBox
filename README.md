@@ -35,8 +35,6 @@ Fot this project I used:
    * Trigger a verification picture after re-lock if the extension is
      available.
    * When a verification code is generated on Chaster.app for a new verification picture, the code is displayed in big on the screen so the wearer can take the picture with the box and doesn't need to write codes anymore
-   * The last verification picture is downloaded by the box and shown by
-     `GET /verificationpicture`, without being logged in to Chaster.app
 
 ## HTTP API
 
@@ -61,6 +59,9 @@ Fot this project I used:
 * `timerHidden`, `frozen`: to display "Time hidden" or "Frozen" instead of a countdown
 * `keyholder`: username of the keyholder of the current lock, `null` for a
   self-lock or when there is no lock
+* `lockId`: id of the current Chaster.app lock, `null` when there is no lock
+* `screenRev`: counter increased by 1 at each update of the e-paper screen
+  (1 for the first one after a start-up): the `rev` of `/screen`
 * `lockCreation`: result of the last lock creation requested with
   `/chasterLock` or `/chasterSelfLock`
 * `keyholderOffer`: result of the last keyholder offer (`/chasterSelfLock`
@@ -169,13 +170,30 @@ application/json`). They are stored in the box preferences. An empty
 `keyholder` removes the default keyholder. The default permissions are
 `trusted_keyholder`.
 
-### Verification picture
+### Screen
 
-`GET /verificationpicture` returns the last verification picture of the
-current lock. The box downloads it from Chaster.app (at start-up and after
-each verification) and keeps it in PSRAM, up to 3 MB: it is downloaded again
-only when the picture changed, and after a restart. The picture is deleted
-when the box becomes free. Without a picture, a 1-pixel image is returned.
+`GET /screen` describes the current e-paper screen as the list of the drawing
+operations done since the last clear of the screen, in order:
+
+```json
+{"rev":42,"width":960,"height":540,"ops":[
+ {"op":"text","x":10,"y":15,"font":"OpenSans48B","align":"left","text":"Locked"},
+ {"op":"text","x":950,"y":8,"font":"OpenSans12","align":"right","fixed":true,"text":"Last updated: 21:00"},
+ {"op":"rect","x":10,"y":280,"w":940,"h":250},
+ {"op":"battery","x":920,"y":470,"size":50,"pct":87,"volt":"4.05"}]}
+```
+
+* `rev`: the `screenRev` of the described screen
+* `text`: `x`, `y` and `align` (`left`, `right`, `center`) as given to the
+  drawing function, `font` is the name of the font, `text` may contain `\n`.
+  With `fixed: true` the baseline is `y` + the font ascender, otherwise `y` +
+  the height of the text
+* `rect`: outline of a black rectangle
+* `battery`: battery icon of height `size` at `x`, `y`, with its charge in
+  percent and its voltage
+
+The list is built while drawing and published with `/getChasterInfo`: the
+request never touches the e-paper.
 
 ### Other changes
 

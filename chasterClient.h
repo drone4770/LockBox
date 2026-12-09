@@ -48,9 +48,6 @@ private:
   int postJson(ChasterAuth *auth, const String &url, const String &body, uint16_t timeoutMs,
                int expectedCode, JsonDocument *filter);
 
-  // Downloads a file of a Chaster server into PSRAM. nullptr on failure.
-  std::shared_ptr<StoredImage> downloadImage(ChasterAuth *auth, const String &url);
-
   // root certificate for api.chaster.app
   const char* root_ca= \
     "-----BEGIN CERTIFICATE-----\n" \
@@ -71,8 +68,6 @@ public:
   ChasterClient();
 
   int update(ChasterData *data, ChasterAuth *auth);
-
-  boolean getLastVerificationPicture(ChasterData *data, ChasterAuth *auth);
 
   boolean updateLastWheelResult(ChasterData *data, ChasterAuth *auth);
 

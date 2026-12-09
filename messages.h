@@ -37,7 +37,6 @@ const char MSG_OPENED_AT[] PROGMEM = "openedAt: ";
 const char MSG_HYGIENE_OPENING_IN_ACTION[] PROGMEM = "Hygiene opening in action";
 // Debug messages
 const char MSG_HTTP_BEGIN_FAILED[] PROGMEM = "HTTP begin failed";
-const char MSG_HTTP_BEGIN_FAILED_FILE_FETCH[] PROGMEM = "HTTP begin failed for file fetch";
 const char MSG_HTTP_BEGIN_FAILED_CREATE_LOCK[] PROGMEM = "HTTP begin failed for create-lock";
 const char MSG_RELOCK[] PROGMEM = "Relock()";
 const char MSG_FAILED_LOCK_COMB[] PROGMEM = "Failed to lock with received combination";

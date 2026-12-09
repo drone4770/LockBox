@@ -93,11 +93,6 @@ ChasterClient cclient;
 String lockCode = "";
 String lastHOT = "";
 boolean lastCanOpen = false;
-boolean getVerificationPicture = false;
-boolean hasPicture = false;
-boolean wasVerify = false;
-unsigned long downloadPictureRequestedAt = 0;  // the picture is fetched 30 s after this
-#define DOWNLOAD_PICTURE_DELAY_MS 30000UL
 unsigned long authTimer = 0;
 boolean waitingForAuth = false;
 
@@ -168,10 +163,10 @@ String keyholderOfferMessage = "";
 // Values read by the web handlers, copied by loop() under webStateMutex
 SemaphoreHandle_t webStateMutex = NULL;
 String webStateString = "";
-std::shared_ptr<StoredImage> webVerificationPicture;  // nullptr when there is no picture to show
 String webChasterInfo = "";          // JSON answer of /getChasterInfo
 String webSharedLocks = "";          // JSON answer of /getSharedLocks, "" until the first fetch
 String webConfig = "";               // JSON answer of GET /config
+String webScreen = "";               // JSON answer of GET /screen (display list)
 String webCfgKeyholder = "";         // copies of the configuration for the handlers
 String webCfgPermissions = DEFAULT_PERMISSIONS;
 unsigned long lastWebStateUpdate = 0;
@@ -603,8 +598,6 @@ void changeModeDisplay(boolean fullClear = false) {
     } else {
       drawString(10, 163, FPSTR(MSG_SELF_LOCKED), LEFT);
     }
-  } else {
-    hasPicture = false;
   }
   if (message != "") {
     setFont(OpenSans18B);
@@ -663,13 +656,6 @@ void changeMode(lockModeType mode, boolean updateDisplay = true) {
     }
     preferences.putChar("lockmode", (uint8_t)mode);
     LOGF("Status: %s", modeString().c_str());
-    if (lockMode == FREE) {
-      // The session is over: forget its verification picture. A picture being
-      // sent by the web server is freed once its answer is complete.
-      hasPicture = false;
-      data.lastVerificationPicture.reset();
-      data.lastVerificationImageKey = "";
-    }
     if (updateDisplay) changeModeDisplay();
   }
 }
@@ -838,12 +824,6 @@ void updateChasterState(DateTime now) {
   if (update == true) {
     changeModeDisplay();
   }
-  if (data.isLockActive && data.toVerify) {
-    wasVerify = true;
-  } else if (data.isLockActive && !data.toVerify && wasVerify) {
-    getVerificationPicture = true;
-    downloadPictureRequestedAt = millis();
-  }
 }
 
 void startScreen() {
@@ -998,6 +978,13 @@ String chasterInfoJson() {
   } else {
     doc["keyholder"] = nullptr;  // self-lock, or no lock
   }
+  if (active && data.lockId != "") {
+    doc["lockId"] = data.lockId;
+  } else {
+    doc["lockId"] = nullptr;
+  }
+  // Same value as the "rev" of /screen: both are published together
+  doc["screenRev"] = screenRev;
   addOpStatus(doc["lockCreation"].to<JsonObject>(), lockCreationStatus, lockCreationMessage);
   addOpStatus(doc["keyholderOffer"].to<JsonObject>(), keyholderOfferStatus, keyholderOfferMessage);
   // Diagnostics: result and date of the last GET /locks
@@ -1025,17 +1012,14 @@ String configJson() {
 
 void publishWebState() {
   String state = getStateString();
-  std::shared_ptr<StoredImage> picture;
-  if (hasPicture && data.isLockActive) {
-    picture = data.lastVerificationPicture;
-  }
   String info = chasterInfoJson();
   String config = configJson();
+  String screen = screenJson;  // display list matching the screenRev of info
   if (webStateMutex != NULL && xSemaphoreTake(webStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     webStateString = state;
-    webVerificationPicture = picture;
     webChasterInfo = info;
     webConfig = config;
+    webScreen = screen;
     webCfgKeyholder = cfgKeyholder;
     webCfgPermissions = cfgPermissions;
     xSemaphoreGive(webStateMutex);
@@ -1160,35 +1144,6 @@ void setup() {
   server.on("/lockbox.css", HTTP_GET, [](AsyncWebServerRequest *request) {
       request->send(SPIFFS, "/lockbox.css", "text/css");
     });
-  // Last verification picture, downloaded by the box: no Chaster login needed
-  server.on("/verificationpicture", HTTP_GET, [](AsyncWebServerRequest *request) {
-      std::shared_ptr<StoredImage> picture;
-      if (webStateMutex != NULL && xSemaphoreTake(webStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        picture = webVerificationPicture;
-        xSemaphoreGive(webStateMutex);
-      }
-      if (!picture) {
-        request->send(SPIFFS, "/pixel.png", "image/png");
-        return;
-      }
-      // The lambda keeps its own reference: the picture stays valid until the
-      // answer is sent, even if loop() stores a newer one in the meantime.
-      AsyncWebServerResponse *response = request->beginResponse(
-        picture->contentType, picture->size,
-        [picture](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
-          if (index >= picture->size) return 0;
-          size_t n = min(maxLen, picture->size - index);
-          memcpy(buffer, picture->bytes + index, n);
-          return n;
-        });
-      response->addHeader("Cache-Control", "no-store");
-      request->send(response);
-    });
-  server.on("/screenimage", HTTP_GET, [](AsyncWebServerRequest *request) {
-      AsyncWebServerResponse *response = request->beginResponse_P(200, "image/x-icon", getImageBits(), EPD_WIDTH * EPD_HEIGHT / 16);
-      request->send(response);
-    });
-
   server.on("/restart", HTTP_GET, [](AsyncWebServerRequest *request) {
       LOGLN("Web server got request for /restart");
       request->send(200, "text/plain", "restart");
@@ -1213,11 +1168,6 @@ void setup() {
     });
   server.on("/refreshScreen", HTTP_GET, [](AsyncWebServerRequest *request) {
       refreshScreenRequested = true;
-      request->send(200, "text/plain", webStateCopy(webStateString));
-    });
-
-  server.on("/downloadVerificationPicture", HTTP_GET, [](AsyncWebServerRequest *request) {
-      getVerificationPicture = true;
       request->send(200, "text/plain", webStateCopy(webStateString));
     });
 
@@ -1389,6 +1339,15 @@ void setup() {
       request->send(202, "text/plain", "Keyholder offer started");
     }, nullptr, collectJsonBody);
 
+  // Display list of the current screen: never touches the e-paper
+  server.on("/screen", HTTP_GET, [](AsyncWebServerRequest *request) {
+      String json = webStateCopy(webScreen);
+      if (json == "") {
+        json = "{\"rev\":0,\"width\":960,\"height\":540,\"ops\":[]}";  // not published yet
+      }
+      request->send(200, "application/json", json);
+    });
+
   server.on("/getSharedLocks", HTTP_GET, [](AsyncWebServerRequest *request) {
       String json = webStateCopy(webSharedLocks);
       if (json == "") {
@@ -1436,6 +1395,13 @@ void setup() {
       request->send(202, "text/plain", "Configuration change accepted");
     }, nullptr, collectJsonBody);
 
+  // Without this, ESPAsyncWebServer answers 500 to unknown paths (its default
+  // catch-all handler has no callback). A known path with another method
+  // (e.g. GET on a POST route) also ends here.
+  server.onNotFound([](AsyncWebServerRequest *request) {
+      request->send(404, "text/plain", "Not found");
+    });
+
   LOGLN("Web routes defined");
 
   // Start server
@@ -1452,9 +1418,6 @@ void setup() {
   bootScreenStart = millis();
   drawBootLine(300, "Waiting for Chaster...");
   publishWebState();  // so that /getState answers right after boot
-
-  getVerificationPicture = true;
-  downloadPictureRequestedAt = millis();
 }
 
 void loop() {
@@ -1847,20 +1810,6 @@ void loop() {
     publishWebState();
   }
 
-  if (getVerificationPicture && millisNow - downloadPictureRequestedAt >= DOWNLOAD_PICTURE_DELAY_MS) {
-    if (lockMode == FREE) {
-      // No picture while the box is free (e.g. a lock unlocked but not archived yet)
-      LOGLN("Box is free: verification picture not fetched");
-      hasPicture = false;
-    } else if (cclient.getLastVerificationPicture(&data, &auth)) {
-      LOGLN("Verification picture saved");
-      hasPicture = true;
-    } else {
-      LOGLN("Failed to get verification picture");
-      hasPicture = false;
-    }
-    getVerificationPicture = false;
-  }
 
   // Free the JSON document between loop iterations (ArduinoJson v7 frees memory on clear())
   cclient.releaseMemory();
